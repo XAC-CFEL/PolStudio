@@ -19,4 +19,4 @@ DEFAULT_CONFIG = PIPELINE_DIR / "config.yaml"
 if str(PIPELINE_DIR) not in sys.path:
     sys.path.insert(0, str(PIPELINE_DIR))
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
