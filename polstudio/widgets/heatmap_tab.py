@@ -12,15 +12,17 @@ transmission calibration. The same panel is shown on the Polarization tab (it mo
 PanelHost), so both tabs always show the same map with the same settings.
 """
 import numpy as np
+import pandas as pd
 import pyqtgraph as pg
 from PyQt6.QtCore import QRectF, Qt
 from PyQt6.QtWidgets import (QCheckBox, QComboBox, QFormLayout, QGroupBox, QHBoxLayout, QLabel, QSpinBox,
                              QStackedWidget, QVBoxLayout, QWidget)
 
+from ..preferences import COLORMAPS, defaultColormap  # noqa: F401  (COLORMAPS: the choices)
 from .navigator import TraceNavigator, traceTable
 from .plot_grid import TOL
+from .settings_dialog import fillColormapCombo
 
-COLORMAPS = ["viridis", "inferno", "plasma", "magma", "cividis", "turbo"]
 PEAK_COLOR = "#EE6677"     # Tol red: readable on all colormaps above
 N_THETA = 720
 RASTER_SIZE = 1024   # polar raster in pixels; the plot is redrawn on demand only, so render it at full quality
@@ -59,7 +61,7 @@ class _HeatmapBase(pg.GraphicsLayoutWidget):
         super().__init__(parent)
         self.plot = self.addPlot(row=0, col=0)
         self.plot.hideButtons()
-        self.colorBar = pg.ColorBarItem(values=(0, 1), colorMap=pg.colormap.get("viridis"), interactive=True,
+        self.colorBar = pg.ColorBarItem(values=(0, 1), colorMap=pg.colormap.get(defaultColormap()), interactive=True,
                                         width=15)
         self.addItem(self.colorBar, row=0, col=1)
         self.colorBar.sigLevelsChanged.connect(self._levelsFromBar)
@@ -316,6 +318,14 @@ class HeatmapTab(QWidget):
         self.navigator = TraceNavigator()
         self.navigator.changed.connect(self.redraw)
         dataLayout.addRow(self.navigator)
+        # Replaces the navigator while runs of the per-run overview are shown: steps through those runs, one heatmap
+        # (the mean of the run's traces) per run
+        self.runNavigator = TraceNavigator(levels=("run",))
+        self.runNavigator.setToolTip("Runs selected in the per-run overview (Polarization tab): the heatmap shows "
+                                     "one of them at a time, the mean of that run's traces")
+        self.runNavigator.changed.connect(self.redraw)
+        self.runNavigator.hide()
+        dataLayout.addRow(self.runNavigator)
         self.averageCheck = QCheckBox("average over all pulses")
         dataLayout.addRow(self.averageCheck)
         self.transmissionCheck = QCheckBox("scale by transmission")
@@ -346,7 +356,9 @@ class HeatmapTab(QWidget):
         self.peaksCheck.setToolTip("Peak position and width from the Peaks tab (single pulse only)")
         form.addRow(self.peaksCheck)
         self.cmapCombo = QComboBox()
-        self.cmapCombo.addItems(COLORMAPS)
+        fillColormapCombo(self.cmapCombo, defaultColormap())
+        self.cmapCombo.setToolTip("Colour scale of this heatmap; starts with the default colour scale of the "
+                                  "Settings window (File → Settings…)")
         form.addRow("colormap", self.cmapCombo)
         self.autoLevelsCheck = QCheckBox("auto levels")
         self.autoLevelsCheck.setChecked(True)
@@ -370,6 +382,32 @@ class HeatmapTab(QWidget):
             check.toggled.connect(self.redraw)
         self.cmapCombo.currentIndexChanged.connect(self.redraw)
         self._nSamples = None
+        self._runs = []          # runs hovered / selected in the Polarization tab's overview: shown one at a time
+        self._runChoices = None  # runs runNavigator steps through
+
+    def applyPreferences(self):
+        """The default colour scale changed (Settings window): use it."""
+        self.cmapCombo.setCurrentText(defaultColormap())   # redraws when it differs
+
+    def _setRunChoices(self, runs):
+        """Let runNavigator step through these runs (keeps the current run when it is still among them)."""
+        if list(runs) != self._runChoices:
+            self._runChoices = list(runs)
+            self.runNavigator.setTraces(pd.DataFrame({"run": runs}))
+
+    def currentRun(self):
+        """Run the heatmap shows from the per-run overview, or None."""
+        if not self.runNavigator.isVisibleTo(self):
+            return None
+        current = self.runNavigator.current()
+        return None if current is None else current["run"]
+
+    def showRuns(self, runs):
+        """Show the mean of the traces of these runs (e.g. hovered in the per-run overview); [] = the usual trace."""
+        runs = [int(r) for r in runs or []]
+        if runs != self._runs:
+            self._runs = runs
+            self.redraw()
 
     # ------------------------------------------------------------------
     def currentView(self):
@@ -407,7 +445,20 @@ class HeatmapTab(QWidget):
         data = self.session.processed
         self.stack.setCurrentWidget(self.cartesian if self.cartesianCheck.isChecked() else self.polar)
         self.angleAxisCheck.setEnabled(self.cartesianCheck.isChecked())
+        # Runs of the per-run overview: one of them at a time (runNavigator), the mean of its traces
+        runMask, run, present = None, None, []
+        if self._runs and data is not None and data.sizes["pulse"]:
+            traceRuns = self.session.traceRuns(data)
+            if traceRuns is not None:
+                present = [r for r in self._runs if (traceRuns == r).any()]
+            if present:
+                self._setRunChoices(present)
+                run = int(self.runNavigator.current()["run"])
+                runMask = traceRuns == run
+        self.runNavigator.setVisible(runMask is not None)
+        self.navigator.setVisible(runMask is None)
         self.navigator.setEnabled(not self.averageCheck.isChecked())
+        self.averageCheck.setEnabled(runMask is None)
         hasTransmission = self.session.transmissionCalib is not None and len(self.session.transmissionCalib) > 0
         self.transmissionCheck.setEnabled(hasTransmission)
         if data is None or data.sizes["pulse"] == 0 or self.navigator.position() is None:
@@ -421,7 +472,14 @@ class HeatmapTab(QWidget):
         angles = self._angles(detectors)
         keep = np.isfinite(angles)
         notes = []
-        if self.averageCheck.isChecked():
+        if runMask is not None:
+            traces = window.isel(pulse=np.flatnonzero(runMask)).mean("pulse").values
+            which = (f"{present.index(run) + 1} of {len(present)} selected" if len(present) > 1 else "")
+            notes.append(f"<b>run {run}</b> (per-run overview{': ' + which if which else ''}): "
+                         f"mean of {int(runMask.sum())} pulses")
+            # photon energy (transmission scaling) of the run's first train
+            peaks, tid = [], data["pulse"].to_index()[int(np.flatnonzero(runMask)[0])][0]
+        elif self.averageCheck.isChecked():
             traces = window.mean("pulse").values
             notes.append(f"mean of {data.sizes['pulse']} pulses")
             peaks, tid = [], None

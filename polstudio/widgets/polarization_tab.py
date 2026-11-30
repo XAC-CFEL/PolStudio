@@ -9,13 +9,15 @@ import pandas as pd
 import pyqtgraph as pg
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg, NavigationToolbar2QT
 from matplotlib.figure import Figure
-from PyQt6.QtCore import Qt, pyqtSignal
+from PyQt6.QtCore import Qt, QTimer, pyqtSignal
 from matplotlib import colormaps
-from PyQt6.QtWidgets import (QCheckBox, QComboBox, QFormLayout, QGroupBox, QHBoxLayout, QLabel, QPushButton,
-                             QSizePolicy, QSplitter, QTabWidget, QVBoxLayout, QWidget)
+from PyQt6.QtWidgets import (QCheckBox, QComboBox, QDockWidget, QFormLayout, QGroupBox, QHBoxLayout, QLabel,
+                             QMainWindow, QPushButton, QSizePolicy, QSplitter, QTabWidget, QToolButton, QVBoxLayout,
+                             QWidget)
 
 from ToFPipeline import polarization_model
 
+from ..preferences import defaultColormap
 from ..session import ERROR_SOURCES, SIGNAL_BASES
 from .heatmap_tab import PanelHost
 from .pandas_model import PandasModel, makeTableView
@@ -48,10 +50,15 @@ POL_TOOLTIPS = {
 
 # Per-run overview: labels of the fit table's columns (auxiliary columns keep their own names)
 OVERVIEW_LABELS = {"run": "run", "photon energy": "photon energy (eV)", "intMethod": "signal basis",
-                   "chi2red": "χ²/dof", "nDetectors": "detectors", "nTraces": "traces"}
-# Fit columns never offered as x / colour / marker (they are the plotted values)
+                   "chi2red": "χ²/dof", "nDetectors": "detectors", "nTraces": "traces", "Plin": "P_lin",
+                   "Plin error": "P_lin error", "phi": "φ (°)", "phi error": "φ error (°)"}
+# Fit columns never offered as colour / marker (they are the fitted values)
 OVERVIEW_PLOTTED = {"Plin", "Plin error", "phi", "phi error", "error"}
+# Fit columns offered on the axes even before the first fit, when the (empty) table has no dtypes yet
+OVERVIEW_NUMERIC = ("Plin", "phi", "run", "photon energy")
 NONE_CHOICE = ""
+# Point colour of each plot (by position) while no 'colour by' column is chosen
+PLOT_COLORS = [TOL[c] for c in ("blue", "red", "green", "purple", "cyan", "yellow")]
 # Numeric columns with at most this many distinct values get one colour / marker per value, more get a colour
 # scale (colour) or equal-width bins (marker)
 MAX_CATEGORIES = 8
@@ -60,6 +67,7 @@ SYMBOLS = ["o", "s", "t1", "d", "t", "p", "h", "star", "+", "x", "t2", "t3"]
 CATEGORY_COLORS = [TOL[c] for c in ("blue", "red", "green", "yellow", "cyan", "purple", "black")]
 MISSING_COLOR = TOL["grey"]
 MISSING_SYMBOL = "x"
+RUN_MARKERS = ["o", "s", "^", "D", "v", "p", "h", "*"]   # matplotlib markers of the runs in the polar plot
 NEUTRAL_COLOR = "#666666"   # legend samples of the marker mapping
 
 
@@ -122,7 +130,7 @@ def colorMapping(values, column):
     if categories is None:     # many numeric values: colour scale
         x = values.astype(float).to_numpy()
         lo, hi = np.nanmin(x), np.nanmax(x)
-        cmap = pg.colormap.get("viridis")
+        cmap = pg.colormap.get(defaultColormap())
         mapped = cmap.map(np.clip((x - lo) / (hi - lo), 0, 1), mode="qcolor")
         colors = [c.name() if np.isfinite(v) else MISSING_COLOR for c, v in zip(mapped, x)]
         return colors, [], (cmap, float(lo), float(hi))
@@ -156,16 +164,86 @@ def markerMapping(values, column):
     return [shapes.get(l, MISSING_SYMBOL) for l in labels], legend
 
 
+def _titled(title, widget):
+    """widget with a small bold heading above it."""
+    box = QWidget()
+    layout = QVBoxLayout(box)
+    layout.setContentsMargins(0, 2, 0, 0)
+    layout.setSpacing(2)
+    label = QLabel(f"<b>{title}</b>")
+    label.setContentsMargins(4, 0, 0, 0)
+    layout.addWidget(label)
+    layout.addWidget(widget, stretch=1)
+    return box
+
+
+class OverviewPlot(QWidget):
+    """One plot of the per-run overview: a numeric column of the fit / aux table against another."""
+    choiceChanged = pyqtSignal(str)       # "x" or "y"
+    removeRequested = pyqtSignal(object)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+        row = QHBoxLayout()
+        row.setContentsMargins(4, 2, 4, 0)
+        self.combos = {"y": QComboBox(), "x": QComboBox()}
+        for key, combo in self.combos.items():
+            combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContents)
+            combo.setToolTip(f"Column on the {key} axis")
+            combo.currentIndexChanged.connect(lambda _, key=key: self.choiceChanged.emit(key))
+        row.addWidget(QLabel("y"))
+        row.addWidget(self.combos["y"])
+        row.addWidget(QLabel("vs x"))
+        row.addWidget(self.combos["x"])
+        row.addStretch(1)
+        self.removeButton = QToolButton()
+        self.removeButton.setText("✕")
+        self.removeButton.setAutoRaise(True)
+        self.removeButton.setToolTip("Remove this plot")
+        self.removeButton.clicked.connect(lambda: self.removeRequested.emit(self))
+        row.addWidget(self.removeButton)
+        layout.addLayout(row)
+        self.plotWidget = pg.PlotWidget()
+        self.plot = self.plotWidget.getPlotItem()
+        self.plot.showGrid(x=True, y=True, alpha=0.3)
+        for side in ("left", "bottom"):
+            # plain values: no automatic "(×0.001)" rescaling of P_lin, photon energy, …
+            self.plot.getAxis(side).enableAutoSIPrefix(False)
+        layout.addWidget(self.plotWidget, stretch=1)
+
+    def setChoices(self, columns, x, y):
+        """Offer ``columns`` on both axes and show x / y (or run / P_lin while that column is not in the table)."""
+        for key, value, fallback in (("x", x, "run"), ("y", y, "Plin")):
+            combo = self.combos[key]
+            combo.blockSignals(True)
+            combo.clear()
+            for column in columns:
+                combo.addItem(overviewLabel(column), column)
+            index = combo.findData(value)
+            combo.setCurrentIndex(index if index >= 0 else max(combo.findData(fallback), 0))
+            combo.blockSignals(False)
+
+    def column(self, key):
+        return self.combos[key].currentData() or ("run" if key == "x" else "Plin")
+
+
 class PolarizationTab(QWidget):
     fitRequested = pyqtSignal(dict)
     fitRunsRequested = pyqtSignal(dict)
     chooseTableRequested = pyqtSignal()
     appendRequested = pyqtSignal()
     loadAuxRequested = pyqtSignal()
+    runsShown = pyqtSignal(list)   # runs hovered / selected in the overview ([]: none)
 
     def __init__(self, session, parent=None):
         super().__init__(parent)
         self.session = session
+        self._hoverRun = None        # run under the mouse in the overview
+        self._shownRuns = None       # runs the polar plot shows now ([]: the overall fit; None: not drawn yet)
+        self._overviewTable = None   # rows of the drawn overview points (spot data = row index)
         layout = QHBoxLayout(self)
         splitter = QSplitter(Qt.Orientation.Horizontal)
         layout.addWidget(splitter)
@@ -198,7 +276,8 @@ class PolarizationTab(QWidget):
         self.loadAuxButton = QPushButton("Load aux data…")
         self.loadAuxButton.setToolTip("Table with one row per run (CSV, TSV, text or Excel): a run column and any "
                                       "other columns, e.g. temperature, polarizer angle, undulator gap. Its columns "
-                                      "can colour / mark the points of the overview and are listed in its table.")
+                                      "can colour / mark the points of the overview and are listed with the per-run "
+                                      "fits (Results table tab).")
         self.loadAuxButton.clicked.connect(self.loadAuxRequested)
         self.clearAuxButton = QPushButton("Clear")
         self.clearAuxButton.clicked.connect(self._clearAux)
@@ -213,18 +292,15 @@ class PolarizationTab(QWidget):
         self.auxLabel = QLabel("")
         self.auxLabel.setWordWrap(True)
         runsLayout.addRow(self.auxLabel)
-        self.overviewXCombo = QComboBox()
         self.overviewColorCombo = QComboBox()
         self.overviewColorCombo.setToolTip(f"Colour of the points: one colour per value, or a colour scale for "
                                            f"numeric columns with more than {MAX_CATEGORIES} values")
         self.overviewMarkerCombo = QComboBox()
         self.overviewMarkerCombo.setToolTip(f"Marker of the points: one marker per value; numeric columns with more "
                                             f"than {MAX_CATEGORIES} values are cut into {MARKER_BINS} bins")
-        self.overviewCombos = {"x": self.overviewXCombo, "color": self.overviewColorCombo,
-                               "marker": self.overviewMarkerCombo}
+        self.overviewCombos = {"color": self.overviewColorCombo, "marker": self.overviewMarkerCombo}
         for key, combo in self.overviewCombos.items():
             combo.currentIndexChanged.connect(lambda _, key=key: self._overviewChoiceChanged(key))
-        runsLayout.addRow("x axis", self.overviewXCombo)
         runsLayout.addRow("colour by", self.overviewColorCombo)
         runsLayout.addRow("marker by", self.overviewMarkerCombo)
         self.overviewLabel = QLabel("")
@@ -272,34 +348,62 @@ class PolarizationTab(QWidget):
         top.setSizes([450, 650])
         right.addWidget(top)
 
-        bottom = QTabWidget()
-        overview = QSplitter(Qt.Orientation.Horizontal)
-        self.overviewView = pg.GraphicsLayoutWidget()
-        self.plinPlot = self.overviewView.addPlot(row=0, col=0)
-        self.plinPlot.setLabel("left", "P_lin")
-        self.phiPlot = self.overviewView.addPlot(row=1, col=0)
-        self.phiPlot.setLabel("left", "φ (°)")
-        self.phiPlot.setXLink(self.plinPlot)
-        # Legend and colour scale in their own column right of the plots, so they never hide points
+        # The panels below the plots are dock widgets of a main window nested in this tab, tabbed together: the
+        # per-run overview can be lifted out into its own window (float button, or drag its title bar) and is put
+        # back by double-clicking its title bar
+        bottom = QMainWindow()
+        bottom.setWindowFlags(Qt.WindowType.Widget)
+        bottom.setDockOptions(QMainWindow.DockOption.AnimatedDocks | QMainWindow.DockOption.AllowTabbedDocks)
+        bottom.setTabPosition(Qt.DockWidgetArea.AllDockWidgetAreas, QTabWidget.TabPosition.North)
+        self.bottomWindow = bottom
+        plotsArea = QWidget()
+        plotsAreaLayout = QVBoxLayout(plotsArea)
+        plotsAreaLayout.setContentsMargins(0, 0, 0, 0)
+        toolbar = QHBoxLayout()
+        toolbar.setContentsMargins(4, 4, 4, 0)
+        self.addPlotButton = QPushButton("Add plot")
+        self.addPlotButton.setToolTip("Add a plot below the others (choose its x and y columns above it)")
+        self.addPlotButton.clicked.connect(self._addPlot)
+        toolbar.addWidget(self.addPlotButton)
+        self.clearSelectionButton = QPushButton("Clear selection")
+        self.clearSelectionButton.setToolTip("Unselect all runs: the polar plot and the heatmap show the overall "
+                                             "fit / their own trace again")
+        self.clearSelectionButton.clicked.connect(lambda: self.setSelectedRuns([]))
+        toolbar.addWidget(self.clearSelectionButton)
+        self.selectionLabel = QLabel("")
+        self.selectionLabel.setToolTip("Hover a point: its run's fit is drawn in the polar plot and the mean of its "
+                                       "traces in the heatmap. Click: select / unselect the run (kept shown).")
+        toolbar.addWidget(self.selectionLabel)
+        toolbar.addStretch(1)
+        plotsAreaLayout.addLayout(toolbar)
+        plotsRow = QHBoxLayout()
+        self.plotSplitter = QSplitter(Qt.Orientation.Vertical)
+        self.plotSplitter.setChildrenCollapsible(False)
+        plotsRow.addWidget(self.plotSplitter, stretch=1)
+        self.overviewPlots = []
+        # Legend and colour scale right of the plots (shared by all of them), so they never hide points
+        self.legendView = pg.GraphicsLayoutWidget()
         self.overviewLegend = pg.LegendItem(verSpacing=-4)
         self.overviewLegend.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Maximum)
-        self.overviewView.addItem(self.overviewLegend, row=0, col=2, rowspan=2)
-        self.overviewView.ci.layout.setColumnStretchFactor(0, 1)
+        self.legendView.addItem(self.overviewLegend, row=0, col=0)
+        self.legendView.hide()
         self.colorBar = None   # colour scale of a numeric 'colour by' column
-        for plot in (self.plinPlot, self.phiPlot):
-            plot.showGrid(x=True, y=True, alpha=0.3)
-            for side in ("left", "bottom"):
-                # plain values: no automatic "(×0.001)" rescaling of P_lin, photon energy, …
-                plot.getAxis(side).enableAutoSIPrefix(False)
-        overview.addWidget(self.overviewView)
-        self.overviewModel = PandasModel()
-        overview.addWidget(makeTableView(self.overviewModel))
-        overview.setSizes([550, 550])
-        bottom.addTab(overview, "Per-run overview")
+        plotsRow.addWidget(self.legendView)
+        plotsAreaLayout.addLayout(plotsRow, stretch=1)
+        self.overviewDock = self._addDock(bottom, "Per-run overview", plotsArea, floatable=True)
+        self.overviewDock.topLevelChanged.connect(self._overviewFloatChanged)
         self.pointsModel = PandasModel()
-        bottom.addTab(makeTableView(self.pointsModel), "Fit points")
+        pointsDock = self._addDock(bottom, "Fit points", makeTableView(self.pointsModel))
+        # Results table tab: the rows of the results table file and, below, the per-run fits with their aux data
+        tables = QSplitter(Qt.Orientation.Vertical)
         self.tableModel = PandasModel()
-        bottom.addTab(makeTableView(self.tableModel), "Results table")
+        tables.addWidget(_titled("Results table file", makeTableView(self.tableModel)))
+        self.overviewModel = PandasModel()
+        tables.addWidget(_titled("Per-run fits (with the aux data of each run)", makeTableView(self.overviewModel)))
+        tableDock = self._addDock(bottom, "Results table", tables)
+        bottom.tabifyDockWidget(self.overviewDock, pointsDock)
+        bottom.tabifyDockWidget(pointsDock, tableDock)
+        self.overviewDock.raise_()
         right.addWidget(bottom)
         right.setSizes([550, 330])
         splitter.addWidget(right)
@@ -308,12 +412,35 @@ class PolarizationTab(QWidget):
         self.reloadTableSettings()
         self.showRunOverview(self.session.runPolarization)
 
+    @staticmethod
+    def _addDock(window, title, widget, floatable=False):
+        dock = QDockWidget(title, window)
+        dock.setObjectName(title.replace(" ", "").replace("-", "") + "Dock")
+        dock.setWidget(widget)
+        # never closable (no menu to bring them back); only the overview can be lifted out
+        dock.setFeatures(QDockWidget.DockWidgetFeature.DockWidgetFloatable
+                         | QDockWidget.DockWidgetFeature.DockWidgetMovable if floatable
+                         else QDockWidget.DockWidgetFeature.NoDockWidgetFeatures)
+        if not floatable:
+            dock.setTitleBarWidget(QWidget())   # the tab names it; a fixed panel needs no title bar
+        window.addDockWidget(Qt.DockWidgetArea.BottomDockWidgetArea, dock)
+        return dock
+
+    def _overviewFloatChanged(self, floating):
+        if floating:
+            # a lifted-out overview gets room for its plots and table
+            self.overviewDock.resize(max(self.overviewDock.width(), 900), max(self.overviewDock.height(), 600))
+        else:
+            # docked back into the tab row: show it, not the tab that was in front meanwhile
+            QTimer.singleShot(0, self.overviewDock.raise_)
+
     def params(self):
         params = self.form.params()
         self.session.state["polarization"] = dict(params)
         return params
 
     def reloadSettings(self):
+        self._hoverRun = None
         self.form.setParams(dict(self.session.state["polarization"]))
         self.reloadTableSettings()
         self.showRunOverview(self.session.runPolarization)
@@ -348,6 +475,7 @@ class PolarizationTab(QWidget):
         self.overviewModel.setDataFrame(self.session.runOverviewTable())
         self.refreshOverviewStatus()
         self._drawOverview()
+        self._refreshShownRuns(force=True)
 
     def onAuxDataChanged(self, warnings=()):
         self.showRunOverview()
@@ -396,23 +524,21 @@ class PolarizationTab(QWidget):
         self.auxLabel.setToolTip(str(file or ""))
 
     def _overviewColumns(self):
-        """(x-axis columns, colour / marker columns) the overview table offers."""
+        """(numeric columns for the axes, colour / marker columns) the overview table offers."""
         table = self.session.runOverviewTable()
+        aux = self.session.auxByRun()
         if table is None:
-            aux = self.session.auxByRun()
-            table = pd.DataFrame(columns=["run", "photon energy", "intMethod"]
-                                 + ([] if aux is None else list(aux.columns)))
+            table = pd.DataFrame(columns=["run", "Plin", "Plin error", "phi", "phi error", "photon energy",
+                                          "intMethod"] + ([] if aux is None else list(aux.columns)))
             if aux is not None:
                 table = pd.concat([table, aux.reset_index(drop=True)], ignore_index=True)
-        columns = [c for c in table.columns if c not in OVERVIEW_PLOTTED]
-        # fit columns first (run, photon energy, basis), then the auxiliary ones in file order, then the rest
-        first = [c for c in ("run", "photon energy", "intMethod") if c in columns]
-        aux = self.session.auxByRun()
-        auxColumns = [c for c in (aux.columns if aux is not None else []) if c in columns]
-        columns = first + auxColumns + [c for c in columns if c not in first and c not in auxColumns]
-        numeric = [c for c in columns if c == "run" or c == "photon energy"
+        # fit columns first (P_lin, φ, run, photon energy, basis), then the auxiliary ones in file order, the rest
+        first = [c for c in ("Plin", "phi", "run", "photon energy", "intMethod") if c in table.columns]
+        auxColumns = [c for c in (aux.columns if aux is not None else []) if c in table.columns and c not in first]
+        ordered = first + auxColumns + [c for c in table.columns if c not in first and c not in auxColumns]
+        numeric = [c for c in ordered if c in OVERVIEW_NUMERIC
                    or (pd.api.types.is_numeric_dtype(table[c]) and not pd.api.types.is_bool_dtype(table[c]))]
-        return numeric, columns
+        return numeric, [c for c in ordered if c not in OVERVIEW_PLOTTED]
 
     def _refreshOverviewChoices(self):
         numeric, columns = self._overviewColumns()
@@ -420,13 +546,58 @@ class PolarizationTab(QWidget):
         for key, combo in self.overviewCombos.items():
             combo.blockSignals(True)
             combo.clear()
-            if key != "x":
-                combo.addItem("(none)", NONE_CHOICE)
-            for column in (numeric if key == "x" else columns):
+            combo.addItem("(none)", NONE_CHOICE)
+            for column in columns:
                 combo.addItem(overviewLabel(column), column)
             index = combo.findData(settings.get(key, NONE_CHOICE))
             combo.setCurrentIndex(index if index >= 0 else 0)
             combo.blockSignals(False)
+        self._syncOverviewPlots()
+        for widget, spec in zip(self.overviewPlots, settings["plots"]):
+            widget.setChoices(numeric, spec.get("x"), spec.get("y"))
+
+    def _syncOverviewPlots(self):
+        """One plot widget per entry of the session's overview plots."""
+        specs = self.session.state["runOverview"]["plots"]
+        while len(self.overviewPlots) > len(specs):
+            self._dropPlotWidget(self.overviewPlots[-1])
+        while len(self.overviewPlots) < len(specs):
+            widget = OverviewPlot()
+            widget.choiceChanged.connect(lambda key, widget=widget: self._plotChoiceChanged(widget, key))
+            widget.removeRequested.connect(self._removePlot)
+            self.plotSplitter.addWidget(widget)
+            self.overviewPlots.append(widget)
+        for widget in self.overviewPlots:
+            widget.removeButton.setEnabled(len(specs) > 1)
+
+    def _dropPlotWidget(self, widget):
+        self.overviewPlots.remove(widget)
+        widget.hide()
+        widget.setParent(None)
+        widget.deleteLater()
+
+    def _addPlot(self):
+        specs = self.session.state["runOverview"]["plots"]
+        used = {spec.get("y") for spec in specs}
+        numeric, _ = self._overviewColumns()
+        y = next((c for c in ["Plin", "phi"] + numeric if c not in used and c != "run"), "Plin")
+        specs.append({"x": specs[-1].get("x", "run") if specs else "run", "y": y})
+        self._refreshOverviewChoices()
+        self._drawOverview()
+
+    def _removePlot(self, widget):
+        specs = self.session.state["runOverview"]["plots"]
+        if len(specs) <= 1 or widget not in self.overviewPlots:
+            return
+        del specs[self.overviewPlots.index(widget)]
+        self._dropPlotWidget(widget)
+        self._refreshOverviewChoices()
+        self._drawOverview()
+
+    def _plotChoiceChanged(self, widget, key):
+        specs = self.session.state["runOverview"]["plots"]
+        specs[self.overviewPlots.index(widget)][key] = widget.column(key)
+        self._drawOverview()
 
     def _overviewChoiceChanged(self, key):
         self.session.state["runOverview"][key] = self.overviewCombos[key].currentData() or NONE_CHOICE
@@ -439,57 +610,77 @@ class PolarizationTab(QWidget):
             return
         failed = int(overview["error"].notna().sum()) if "error" in overview else 0
         nRuns = overview["run"].nunique() if "run" in overview else len(overview)
-        text = f"{nRuns} runs fitted" + (f", {failed} failed (see the table)" if failed else "")
+        text = f"{nRuns} runs fitted" + (f", {failed} failed (see the per-run fits in the Results table tab)"
+                                         if failed else "")
         if not self.session.runPolarizationIsCurrent():
             text = "Outdated – the peak results or settings changed; fit again\n" + text
         self.overviewLabel.setText(text)
 
     def _drawOverview(self):
         """
-        P_lin and φ per run against the chosen x column; colour and marker from any column of the fit table or the
-        auxiliary data. Hovering a point lists its run's values.
+        Every overview plot: its y column against its x column, one point per run (and signal basis), with error
+        bars where the table has a '<column> error'. Colour and marker from any column of the fit table or the
+        auxiliary data, the same in all plots. Hovering a point lists its run's values.
         """
-        for plot in (self.plinPlot, self.phiPlot):
-            plot.clear()
+        self._overviewTable = None
+        self._refreshSelectionLabel()
+        for widget in self.overviewPlots:
+            widget.plot.clear()
+            widget.plot.enableAutoRange()
+            widget.plot.setLabel("bottom", overviewLabel(widget.column("x")))
+            widget.plot.setLabel("left", overviewLabel(widget.column("y")))
         self.overviewLegend.clear()
         if self.colorBar is not None:
-            self.overviewView.removeItem(self.colorBar)
+            self.legendView.removeItem(self.colorBar)
             self.colorBar = None
+        self.legendView.hide()
         table = self.session.runOverviewTable()
-        if table is None or not len(table) or "Plin" not in table:
+        if table is None or not len(table):
             return
         table = table.reset_index(drop=True)
-        settings = self.session.state["runOverview"]
-        xKey = self.overviewXCombo.currentData() or "run"
-        xKey = xKey if xKey in table else "run"
-        self.phiPlot.setLabel("bottom", overviewLabel(xKey))
-        # Only the points that can be drawn (e.g. no x value without auxiliary data) take part in the mapping
-        x = table[xKey].to_numpy(dtype=float)
-        drawn = np.isfinite(x) & (np.isfinite(table["Plin"].to_numpy(dtype=float))
-                                  | np.isfinite(table["phi"].to_numpy(dtype=float)))
+        axes = [(widget, widget.column("x"), widget.column("y")) for widget in self.overviewPlots]
+        axes = [(widget, x, y) for widget, x, y in axes if x in table and y in table]
+
+        def values(column):
+            return pd.to_numeric(table[column], errors="coerce").to_numpy(dtype=float)
+
+        # Only the points that can be drawn in some plot (e.g. no x value without auxiliary data) take part in
+        # the colour / marker mapping
+        drawn = np.zeros(len(table), dtype=bool)
+        for _, x, y in axes:
+            drawn |= np.isfinite(values(x)) & np.isfinite(values(y))
         table = table[drawn].reset_index(drop=True)
         if not len(table):
             return
+        settings = self.session.state["runOverview"]
         colorKey = settings.get("color") if settings.get("color") in table else NONE_CHOICE
         markerKey = settings.get("marker") if settings.get("marker") in table else NONE_CHOICE
         colors, colorLegend, scale = colorMapping(table[colorKey], colorKey) if colorKey else (None, [], None)
         symbols, markerLegend = markerMapping(table[markerKey], markerKey) if markerKey else (None, [])
         symbols = symbols or ["o"] * len(table)
-        x = table[xKey].to_numpy(dtype=float)
-        for plot, key, defaultColor in ((self.plinPlot, "Plin", TOL["blue"]), (self.phiPlot, "phi", TOL["red"])):
-            c = colors or [defaultColor] * len(table)
-            y = table[key].to_numpy(dtype=float)
-            err = table.get(f"{key} error")
-            err = np.nan_to_num(err.to_numpy(dtype=float)) if err is not None else np.zeros_like(y)
+        self._overviewTable = table
+        selected = set(self.selectedRuns())
+        runs = pd.to_numeric(table["run"], errors="coerce") if "run" in table else pd.Series(np.nan, index=table.index)
+        pens = [pg.mkPen("k", width=2) if r in selected else pg.mkPen(None) for r in runs]
+        for widget, xKey, yKey in axes:
+            index = self.overviewPlots.index(widget)
+            c = np.asarray(colors or [PLOT_COLORS[index % len(PLOT_COLORS)]] * len(table))
+            x, y = values(xKey), values(yKey)
+            err = np.nan_to_num(values(f"{yKey} error")) if f"{yKey} error" in table else np.zeros_like(y)
             ok = np.isfinite(x) & np.isfinite(y)
-            for color in dict.fromkeys(np.asarray(c)[ok]):
-                sel = ok & (np.asarray(c) == color)
-                plot.addItem(pg.ErrorBarItem(x=x[sel], y=y[sel], height=2 * err[sel], beam=0, pen=pg.mkPen(color)))
+            for color in dict.fromkeys(c[ok]):
+                sel = ok & (c == color)
+                if err[sel].any():
+                    widget.plot.addItem(pg.ErrorBarItem(x=x[sel], y=y[sel], height=2 * err[sel], beam=0,
+                                                        pen=pg.mkPen(color)))
             rows = np.flatnonzero(ok)
-            plot.addItem(pg.ScatterPlotItem(
-                x=x[ok], y=y[ok], data=rows, size=8, pen=None, symbol=[symbols[i] for i in rows],
+            scatter = pg.ScatterPlotItem(
+                x=x[ok], y=y[ok], data=rows, size=8, pen=[pens[i] for i in rows], symbol=[symbols[i] for i in rows],
                 brush=[pg.mkBrush(c[i]) for i in rows], hoverable=True, hoverSize=11,
-                hoverPen=pg.mkPen("k"), tip=lambda x, y, data, table=table: self._pointTip(table, data)))
+                hoverPen=pg.mkPen("k"), tip=lambda x, y, data, table=table: self._pointTip(table, data))
+            scatter.sigHovered.connect(self._pointsHovered)
+            scatter.sigClicked.connect(self._pointsClicked)
+            widget.plot.addItem(scatter)
         # Legend: one entry per colour and per marker value (combined when both show the same column)
         prefix = lambda key: "" if key == "intMethod" else f"{overviewLabel(key)} = "
         if colorKey == markerKey and colorLegend and markerLegend:
@@ -506,7 +697,11 @@ class PolarizationTab(QWidget):
             cmap, lo, hi = scale
             self.colorBar = pg.ColorBarItem(values=(lo, hi), colorMap=cmap, interactive=False, width=15,
                                             label=overviewLabel(colorKey), colorMapMenu=False)
-            self.overviewView.addItem(self.colorBar, row=0, col=1, rowspan=2)
+            self.legendView.addItem(self.colorBar, row=1, col=0)
+        if entries or scale is not None:
+            width = self.overviewLegend.boundingRect().width() if entries else 0
+            self.legendView.setFixedWidth(int(max(width, 90 if scale is not None else 0)) + 20)
+            self.legendView.show()
 
     def _pointTip(self, table, row):
         """Tooltip of one overview point: the run's fit values and all its other columns."""
@@ -522,6 +717,67 @@ class PolarizationTab(QWidget):
             if column not in OVERVIEW_PLOTTED and column not in ("run", "intMethod"):
                 lines.append(f"{overviewLabel(column)}: {_formatValue(value)}")
         return "\n".join(lines)
+
+    def applyPreferences(self):
+        """The default colour scale changed (Settings window): redraw the overview's colour scale with it."""
+        self._drawOverview()
+
+    # ------------------------------------------------------------------ hovered / selected runs
+    def selectedRuns(self):
+        return [int(r) for r in self.session.state["runOverview"].get("selected") or []]
+
+    def setSelectedRuns(self, runs):
+        self.session.state["runOverview"]["selected"] = sorted({int(r) for r in runs})
+        self._drawOverview()
+        self._refreshShownRuns()
+
+    def shownRuns(self):
+        """Runs the polar plot and the heatmap show: the hovered one, else the selected ones with a per-run fit."""
+        overview = self.session.runPolarization
+        if overview is None or "run" not in overview:
+            return []
+        fitted = {int(r) for r in pd.to_numeric(overview["run"], errors="coerce").dropna()}
+        if self._hoverRun in fitted:
+            return [self._hoverRun]
+        return [r for r in self.selectedRuns() if r in fitted]
+
+    def _runsOfPoints(self, points):
+        table = self._overviewTable
+        if table is None or "run" not in table:
+            return []
+        runs = pd.to_numeric(table["run"].iloc[[int(p.data()) for p in points]], errors="coerce").dropna()
+        return [int(r) for r in runs]
+
+    def _pointsHovered(self, _scatter, points, _event=None):
+        runs = self._runsOfPoints(points)
+        run = runs[0] if runs else None
+        if run != self._hoverRun:
+            self._hoverRun = run
+            self._refreshShownRuns()
+
+    def _pointsClicked(self, _scatter, points, _event=None):
+        runs = self._runsOfPoints(points)
+        if not runs:
+            return
+        selected = set(self.selectedRuns()) ^ {runs[0]}
+        # Redrawing removes the clicked item: do it after its click handling has finished
+        QTimer.singleShot(0, lambda: self.setSelectedRuns(selected))
+
+    def _refreshShownRuns(self, force=False):
+        runs = self.shownRuns()
+        if runs != self._shownRuns or force:
+            self._shownRuns = runs
+            self._drawPolar()
+            self.runsShown.emit(runs)
+        self._refreshSelectionLabel()
+
+    def _refreshSelectionLabel(self):
+        selected = self.selectedRuns()
+        self.clearSelectionButton.setEnabled(bool(selected))
+        text = f"selected: {', '.join(str(r) for r in selected)}" if selected else "hover / click points to show runs"
+        if self._hoverRun is not None:
+            text = f"showing run {self._hoverRun}" + (f" ({text})" if selected else "")
+        self.selectionLabel.setText(text)
 
     # ------------------------------------------------------------------ fit
     def onProcessedChanged(self):
@@ -586,31 +842,88 @@ class PolarizationTab(QWidget):
                 lines.append(f"Note: transmission was derived from runs {sorted(calRuns & fitRuns)}, "
                              "which are also fitted here – the result reproduces the reference distribution.")
         self.resultLabel.setText("\n".join(lines))
-        self._drawFits(fits)
+        self._refreshShownRuns(force=True)   # the overall fit, unless runs of the overview are shown
         self._showPoints(fits)
 
-    def _drawFits(self, fits):
+    def _drawPolar(self):
+        """The polar plot: the fits of the hovered / selected runs, else the overall fit."""
+        runs = self._shownRuns or []
+        if runs:
+            self._drawFits(*self._runEntries(runs))
+        elif self.session.polarization is not None and self.session.polarization.get("points"):
+            self._drawFits(self._basisEntries(self._fits(self.session.polarization)))
+        else:
+            self.resetPolAxis()
+            self.canvas.draw_idle()
+
+    @staticmethod
+    def _basisEntries(fits):
+        """What _drawFits draws for {basis: fit}: one colour / marker / line style per signal basis."""
+        entries = []
+        for basis, fit in fits.items():
+            color, marker, _, lineStyle, _ = basisStyle(basis)
+            p, e = fit["params"], fit["errors"]
+            label = (SIGNAL_BASES.get(basis, basis) if len(fits) > 1
+                     else f"P_lin = {p['Plin']:.3f} ± {e['Plin']:.3f}, φ = {p['phi']:.1f} ± {e['phi']:.1f}°")
+            entries.append({"fit": fit, "color": color, "marker": marker, "lineStyle": lineStyle, "label": label})
+        return entries
+
+    def _runEntries(self, runs):
+        """
+        (entries, title) for the per-run fits of runs: one run with every signal basis it was fitted with, several
+        runs with the main basis (intMethod) only, one colour / marker per run.
+        """
+        overview = self.session.runPolarization
+        main = self.session.state["polarization"].get("intMethod") or "height"
+
+        def bases(run):
+            rows = overview[pd.to_numeric(overview["run"], errors="coerce") == run]
+            if "error" in rows:
+                rows = rows[rows["error"].isna()]
+            return list(rows["intMethod"].dropna().astype(str)) if "intMethod" in rows else [main]
+
+        if len(runs) == 1:
+            run = runs[0]
+            fits = {b: f for b in bases(run) if (f := self.session.runFit(run, b)) is not None}
+            title = f"Run {run}: " + ("detector mean / fitted scale, ±1σ" if fits else "no fit")
+            return self._basisEntries(fits), title
+        entries = []
+        colors = _categoryColors(len(runs))
+        for k, run in enumerate(runs):
+            available = bases(run)
+            basis = main if main in available else (available[0] if available else None)
+            fit = self.session.runFit(run, basis) if basis else None
+            if fit is None:
+                continue
+            p, e = fit["params"], fit["errors"]
+            entries.append({"fit": fit, "color": colors[k], "marker": RUN_MARKERS[k % len(RUN_MARKERS)],
+                            "lineStyle": "-", "label": f"run {run}: P_lin = {p['Plin']:.3f} ± {e['Plin']:.3f}, "
+                                                       f"φ = {p['phi']:.1f} ± {e['phi']:.1f}°"})
+        return entries, f"Runs ({SIGNAL_BASES.get(main, main)}): detector mean / fitted scale, ±1σ"
+
+    def _drawFits(self, entries, title="Detector mean / fitted scale, ±1σ"):
         """
         Polar plot of every fit: points with ±1σ error bars and the model, each divided by its fitted scale so
-        signals of different size (heights, areas) overlay. One colour / marker / line style per signal basis.
+        signals of different size (heights, areas) overlay. entries: [{fit, color, marker, lineStyle, label}].
         """
         ax = self.resetPolAxis()
-        single = len(fits) == 1
+        single = len(entries) == 1
         rMax = 0.0
-        for basis, fit in fits.items():
+        for k, entry in enumerate(entries):
+            fit = entry["fit"]
             points = fit.get("points")
             if not points:
                 continue
-            color, marker, _, lineStyle, _ = basisStyle(basis)
+            color, marker, lineStyle = entry["color"], entry["marker"], entry["lineStyle"]
             p, e = fit["params"], fit["errors"]
             scale = p.get("scale") or 1.0
             # One marker per detector: mean over its traces with the propagated 1σ of that mean (every trace is in
-            # the Fit points table); the bases are nudged apart in angle so their markers do not hide each other
+            # the Fit points table); the fits are nudged apart in angle so their markers do not hide each other
             perDet = (pd.DataFrame(points).groupby("detector")
                       .agg(angle=("angle", "first"), y=("corrected", "mean"),
                            var=("corrected error", lambda e: np.nansum(np.square(e)) / max(np.isfinite(e).sum(), 1) ** 2
                                 if np.isfinite(e).any() else np.nan), n=("corrected", "size")).reset_index())
-            nudge = 0.0 if single else 1.5 * (list(fits).index(basis) - (len(fits) - 1) / 2)
+            nudge = 0.0 if single else 1.5 * (k - (len(entries) - 1) / 2)
             theta = np.deg2rad(perDet["angle"].to_numpy(dtype=float) + nudge)
             y = perDet["y"].to_numpy(dtype=float) / scale
             err = np.sqrt(perDet["var"].to_numpy(dtype=float)) / scale
@@ -620,9 +933,7 @@ class PolarizationTab(QWidget):
             phiRad = np.deg2rad(p["phi"])
             thetaFit = np.linspace(0, 2 * np.pi, 361)
             model = polarization_model(thetaFit, p["Plin"], phiRad, beta2, 1.0)
-            label = (SIGNAL_BASES.get(basis, basis) if not single
-                     else f"P_lin = {p['Plin']:.3f} ± {e['Plin']:.3f}, φ = {p['phi']:.1f} ± {e['phi']:.1f}°")
-            ax.plot(thetaFit, model, color=color, linestyle=lineStyle, linewidth=1.5, label=label)
+            ax.plot(thetaFit, model, color=color, linestyle=lineStyle, linewidth=1.5, label=entry["label"])
             top = float(np.nanmax(np.concatenate([model, y + np.nan_to_num(err)])))
             rMax = max(rMax, top)
             if p["Plin"] > 0.015:
@@ -639,9 +950,11 @@ class PolarizationTab(QWidget):
         if rMax > 0:
             ax.set_ylim(0, rMax * 1.15)
         # Below the plot, so it never covers points; the result panel lists φ and χ² of every basis
-        ax.legend(loc="upper center", bbox_to_anchor=(0.5, -0.06), fontsize=7, ncol=1 if single else 2,
-                  frameon=False, handlelength=2.5)
-        ax.set_title("Detector mean / fitted scale, ±1σ", fontsize=9)
+        if entries:
+            short = all(len(entry["label"]) <= 25 for entry in entries)
+            ax.legend(loc="upper center", bbox_to_anchor=(0.5, -0.06), fontsize=7,
+                      ncol=2 if short and not single else 1, frameon=False, handlelength=2.5)
+        ax.set_title(title, fontsize=9)
         self.canvas.draw_idle()
 
     def _showPoints(self, fits):

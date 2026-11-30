@@ -17,6 +17,8 @@ from .widgets.peaks_tab import PeaksTab
 from .widgets.heatmap_tab import HeatmapTab, PanelHost
 from .widgets.polarization_tab import PolarizationTab
 from .widgets.preprocess_tab import PreprocessTab
+from .widgets.settings_dialog import SettingsDialog
+from .preferences import preferences
 from .workers import Task
 
 
@@ -84,6 +86,8 @@ class MainWindow(QMainWindow):
         self._addAction(fileMenu, "Load config.yaml…", self.loadConfigDialog)
         self._addAction(fileMenu, "Save config.yaml…", self.saveConfigDialog)
         fileMenu.addSeparator()
+        self._addAction(fileMenu, "Settings…", self.openSettings, QKeySequence("Ctrl+,"))
+        fileMenu.addSeparator()
         self._addAction(fileMenu, "Quit", self.close, QKeySequence.StandardKey.Quit)
         calMenu = self.menuBar().addMenu("&Calibration")
         self._addAction(calMenu, "Load calibration…", self.loadCalibrationDialog)
@@ -91,6 +95,14 @@ class MainWindow(QMainWindow):
         viewMenu = self.menuBar().addMenu("&View")
         viewMenu.addAction(self.dataDock.toggleViewAction())
         viewMenu.addAction(self.logDock.toggleViewAction())
+
+    def openSettings(self):
+        SettingsDialog(self).exec()
+
+    def _preferencesChanged(self, key):
+        if key == "colormap":
+            self.heatmapTab.applyPreferences()
+            self.polarizationTab.applyPreferences()
 
     def _addAction(self, menu, text, slot, shortcut=None):
         action = QAction(text, self)
@@ -122,6 +134,8 @@ class MainWindow(QMainWindow):
         self.polarizationTab.chooseTableRequested.connect(self.chooseResultsTable)
         self.polarizationTab.appendRequested.connect(lambda: self.appendToResultsTable(auto=False))
         self.polarizationTab.loadAuxRequested.connect(self.loadAuxDataDialog)
+        self.polarizationTab.runsShown.connect(self._overviewRunsShown)
+        preferences().changed.connect(self._preferencesChanged)
 
     # ------------------------------------------------------------------ helpers
     def appendLog(self, text):
@@ -342,8 +356,15 @@ class MainWindow(QMainWindow):
     def _moveHeatmap(self, _index):
         if self.tabs.currentWidget() is self.polarizationTab:
             self.polarizationTab.heatmapHost.adopt(self.heatmapTab)
+            self.heatmapTab.showRuns(self.polarizationTab.shownRuns())
         elif self.tabs.currentWidget() is self.heatmapHost:
             self.heatmapHost.adopt(self.heatmapTab)
+            self.heatmapTab.showRuns([])   # the Heatmap tab shows its own trace
+
+    def _overviewRunsShown(self, runs):
+        # The heatmap follows the overview only while it is shown next to it
+        if self.tabs.currentWidget() is self.polarizationTab:
+            self.heatmapTab.showRuns(runs)
 
     def fitRuns(self, params):
         if self.session.results is None or not len(self.session.results):

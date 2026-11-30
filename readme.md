@@ -18,6 +18,30 @@ python -m polstudio
 Optional start-up arguments: `--data <folder>` scans a data folder, `--session <folder>` reopens a
 saved session, `--config <config.yaml>` uses another pipeline config (default `ToFPipeline/config.yaml`).
 
+## Settings
+
+*File → Settings…* (Ctrl+,) holds preferences that are not part of an analysis and are kept between starts (in
+`%APPDATA%\PolStudio\PolStudio.ini`; the window shows the path, `POLSTUDIO_SETTINGS=<file.ini>` uses another file):
+
+- **Default colour scale** (viridis): colour scale of the heatmaps (Heatmap and Polarization tab) and of the per-run
+  overview's colour bar (*colour by* a numeric column). The Heatmap tab's *colormap* still switches it for the moment.
+
+## Standalone release (Windows, no Python needed)
+
+```powershell
+powershell -ExecutionPolicy Bypass -File packaging\build.ps1
+```
+
+builds `dist\PolStudio\PolStudio.exe` and packs it as `dist\PolStudio-<version>-win64.zip`. The script creates a
+clean build environment in `.venv-build` on its first run (`-Fresh` recreates it, `-Python <exe>` picks the
+interpreter), installs `requirements.txt` + PyInstaller there and freezes the app with `packaging/polstudio.spec`.
+Commit (and update the ToFPipeline submodule) before building: the build records both commits for the session
+manifests, a `-dirty` suffix marks uncommitted changes.
+
+Users unzip the folder anywhere writable and start `PolStudio.exe` (the start-up arguments above work too). The
+bundled `config.yaml` is the default config; results and calibrations go to `results\` next to `PolStudio.exe`.
+Build on the oldest Windows version you need to support; the release runs on 64-bit Windows 10/11.
+
 ## Workflow
 
 | Step | Where | What happens |
@@ -81,8 +105,25 @@ run;temperature;polarizer;sample
 
 The run column is found by name (`run`, `daq_run`, `run number`, …, else the first column) and can be changed with
 *run column*; its values may be numbers or text such as `run52190` (the last number counts). All other columns are
-joined to the per-run fits (a column named like a fit column gets the suffix ` (aux)`) and shown in the overview
-table. *x axis* takes any numeric column, *colour by* and *marker by* any column of the fits or the aux data:
+joined to the per-run fits (a column named like a fit column gets the suffix ` (aux)`). The table of the per-run
+fits with these columns is on the *Results table* tab, below the rows of the results table file.
+
+The *Per-run overview* plots can be lifted out of the window like the *Data* dock (float button in its title bar,
+or drag the title bar), e.g. onto a second screen; they stay open on every tab, and double-clicking the title bar
+puts them back next to *Fit points* and *Results table*.
+
+The overview starts with two plots, P_lin and φ against the run. Every plot has its own *y* and *x* choice (any
+numeric column of the fits or the aux data, e.g. P_lin vs temperature or temperature vs run; error bars where the
+table has a `<column> error`) and a ✕ to remove it; *Add plot* adds one below.
+
+Hovering a point shows its run above the overview: the polar plot draws that run's own fit (every signal basis it
+was fitted with) and the heatmap the mean of the run's traces. Clicking a point selects its run (black ring), clicking
+again unselects it; the selected runs stay shown when the mouse leaves. The polar plot overlays them (one colour per
+run, main signal basis); the heatmap shows one run at a time, the mean of its traces, and its *run* selector (in
+place of run / trainId / pulseId) steps through the selected runs only. *Clear selection* returns both to the overall
+fit and the usual trace. The selection is saved with the session. The Heatmap tab itself keeps showing its own trace.
+
+*colour by* and *marker by* (side panel) take any column of the fits or the aux data and apply to all plots:
 
 - text columns and numeric ones with ≤ 8 distinct values get one colour / marker per value (legend right of the plot);
 - numeric columns with more values get a viridis colour scale (colour bar) or 5 equal-width marker bins;

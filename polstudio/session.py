@@ -148,11 +148,30 @@ LEVEL_LOADED, LEVEL_PROCESSED, LEVEL_RESULTS, LEVEL_POLARIZATION = range(4)
 
 
 def _gitCommit(path):
+    from . import FROZEN, ROOT
+    if FROZEN:
+        # No git checkout in a standalone build: the build script records the commits
+        try:
+            from ._build_info import COMMITS
+        except ImportError:
+            return None
+        return COMMITS.get(Path(path).resolve().relative_to(ROOT.resolve()).as_posix())
     try:
         return subprocess.run(["git", "-C", str(path), "rev-parse", "--short", "HEAD"], capture_output=True,
                               text=True, timeout=5).stdout.strip() or None
     except Exception:
         return None
+
+
+def _migrateRunOverview(state):
+    """Sessions saved before the overview had configurable plots: one x column for the fixed P_lin and φ plots."""
+    overview = state.get("runOverview")
+    if isinstance(overview, dict) and "plots" not in overview and "x" in overview:
+        x = overview.pop("x") or "run"
+        overview["plots"] = [{"x": x, "y": "Plin"}, {"x": x, "y": "phi"}]
+    if isinstance(overview, dict):
+        for key in ("linkX", "linkY"):   # axis linking was removed
+            overview.pop(key, None)
 
 
 def _jsonable(obj):
@@ -244,6 +263,7 @@ class AnalysisSession:
         state = self.config.get(SESSION_KEY)
         if state:
             state = copy.deepcopy(state)
+            _migrateRunOverview(state)
             # Keep defaults for parameters added after the session was saved
             for key in ("peaks", "calibration", "polarization", "resultsTable", "auxData", "runOverview"):
                 if isinstance(state.get(key), dict):
@@ -280,8 +300,12 @@ class AnalysisSession:
             "workers": 0,                # worker processes per detector; 0 = auto, 1 = no pool
             "resultsTable": {"file": None, "auto": False},   # polarization results table (results_table.py)
             "auxData": {"file": None, "runColumn": None},    # auxiliary per-run data (loadAuxData)
-            # per-run overview plot: x axis, colour and marker taken from these columns ("" = none)
-            "runOverview": {"x": "run", "color": "intMethod", "marker": "intMethod"},
+            # per-run overview: one plot per entry (columns on its x and y axis); colour and marker of the points
+            # from these columns in every plot ("" = none)
+            # selected: runs clicked in the overview, shown in the polar fit plot and the heatmap
+            "runOverview": {"plots": [{"x": "run", "y": "Plin"}, {"x": "run", "y": "phi"}],
+                            "color": "intMethod", "marker": "intMethod",
+                            "selected": []},
         }
 
     def reset(self):
@@ -302,6 +326,8 @@ class AnalysisSession:
         self.polarizationByBasis = {}      # {intMethod: fit} with allBases (the main fit included)
         self.runPolarization = None        # fitPolarizationPerRun: DataFrame, one row per run
         self.runPolarizationInputs = None
+        self.runPolarizationParams = None  # fit settings of runPolarization (None: the current ones)
+        self.runFits = {}                  # {(run, basis): fit with points} of runPolarization, see runFit
         self.calibrateObj = None
         # What each product was made from, so update() only recomputes what changed (see update)
         self.productSig = {}
@@ -676,6 +702,22 @@ class AnalysisSession:
             results = results.merge(pe, on="trainId", how="left")
         return stackErrors(results)
 
+    def traceRuns(self, data):
+        """
+        Run of every trace of data (along pulse), NaN where unknown, or None: the daq_run coordinate, else looked up
+        by trainId like the peak results do (stacked traces carry the first trainId of their block).
+        """
+        if "daq_run" in data.coords:
+            return pd.to_numeric(pd.Series(data["daq_run"].values), errors="coerce").to_numpy(dtype=float)
+        trainIds = pd.Series(data["pulse"].to_index().get_level_values("trainId"))
+        for table in (self._photonEnergyTable(), self.results):
+            if table is not None and {"trainId", "daq_run"} <= set(table.columns):
+                mapping = table.drop_duplicates("trainId").set_index("trainId")["daq_run"]
+                runs = pd.to_numeric(trainIds.map(mapping), errors="coerce").to_numpy(dtype=float)
+                if np.isfinite(runs).any():
+                    return runs
+        return None
+
     def _photonEnergyTable(self):
         """Loader's trainId / daq_run / Photon Energy table with the overrides applied, or None."""
         pe = self.loader.photonEnergy if self.loader is not None else None
@@ -1015,6 +1057,7 @@ class AnalysisSession:
             if warning:
                 log(f"Warning: {warning}")
         rows = []
+        self.runFits = {}
         for run, group in self.results.groupby("daq_run"):
             for basis in bases:
                 row = {"run": int(run), "intMethod": basis,
@@ -1023,6 +1066,7 @@ class AnalysisSession:
                        "nTraces": group.groupby(["trainId", "pulseId"]).ngroups}
                 try:
                     fit = self._fitPolarization(group, {**params, "intMethod": basis})
+                    self.runFits[(int(run), basis)] = fit
                     for name, value in fit["params"].items():
                         row[name] = value
                         row[f"{name} error"] = fit["errors"].get(name)
@@ -1033,7 +1077,28 @@ class AnalysisSession:
                 rows.append(row)
         self.runPolarization = pd.DataFrame(rows)
         self.runPolarizationInputs = self._polarizationSignature()
+        self.runPolarizationParams = params
         return self.runPolarization
+
+    def runFit(self, run, basis):
+        """
+        The per-run fit of one run and signal basis with its fitted points (for drawing it), or None when it
+        failed. Fits of a reopened session are redone on demand from the peak results with the saved settings.
+        """
+        key = (int(run), basis)
+        if key not in self.runFits:
+            fit = None
+            if self.results is not None and "daq_run" in self.results:
+                group = self.results[self.results["daq_run"] == key[0]]
+                if len(group):
+                    params = dict(self.runPolarizationParams or self.state["polarization"])
+                    try:
+                        fit = self._fitPolarization(group, {**params, "intMethod": basis})
+                    except Exception as e:
+                        print(f"Run {key[0]} ({SIGNAL_BASES.get(basis, basis)}): polarization fit failed: "
+                              f"{type(e).__name__}: {e}")
+            self.runFits[key] = fit
+        return self.runFits[key]
 
     # ------------------------------------------------------------------ auxiliary run data
     def loadAuxData(self, source, runColumn=None):

@@ -2,3 +2,8 @@ __pycache__/
 *.py[cod]
 # analysis output written by the GUI
 results/
+# standalone build (packaging/build.ps1)
+.venv-build/
+build/
+dist/
+polstudio/_build_info.py
