@@ -25,6 +25,13 @@ PEAK_TOOLTIPS = {
     "slopeStartHeight": "Per-peak baseline: start the walk where the trace falls below this fraction of the "
                         "peak height (e.g. 0.5 = FWHM edges) instead of at the peak",
     "noiseRegion": "[start, stop] sample range used for the noise amplitude (drag the red region)",
+    "fitGaussians": "Fit a Gaussian to every peak after finding it (PeakFinder.fitGaussians), on the peak's own "
+                    "baseline-corrected trace, with the noise floor as the error of every sample (so the fit errors "
+                    "are the noise propagated, like those of the peak height / area). Needed for the 'Gaussian "
+                    "height' / 'Gaussian area' signal bases.",
+    "gaussUpperHalf": "Fit only the samples above half the peak height (less sensitive to tails and background)",
+    "gaussRoiWidth": "Fit region in peak widths on each side (empty = 2 with the upper half, 1 without); "
+                     "never wider than the per-peak baseline",
 }
 
 
@@ -129,8 +136,11 @@ class PeaksTab(QWidget):
         self.model.setDataFrame(results)
         if results is not None and len(results):
             nPulses = results.groupby(["trainId", "pulseId"]).ngroups
-            self.summaryLabel.setText(f"{len(results)} peaks in {nPulses} pulses "
-                                      f"({results['detector'].nunique()} detectors)")
+            text = f"{len(results)} peaks in {nPulses} pulses ({results['detector'].nunique()} detectors)"
+            if "gauss_amplitude" in results:
+                failed = int(results["gauss_amplitude"].isna().sum())
+                text += f"; Gaussian fit failed for {failed}" if failed else "; Gaussian fits OK"
+            self.summaryLabel.setText(text)
         else:
             self.summaryLabel.setText("No peaks found" if results is not None else "")
         self.redraw()
@@ -198,6 +208,13 @@ class PeaksTab(QWidget):
         h = row["height"] * widthFraction
         plot.plot([x[pos] + row["width left"], x[pos] + row["width right"]], [h, h],
                   pen=pg.mkPen(TOL["purple"], width=2))
+        # Gaussian fit, also on the baseline-corrected trace (centre and sigma in positional samples)
+        amp, center, sigma = (row.get(k, np.nan) for k in ("gauss_amplitude", "gauss_center", "gauss_sigma"))
+        if np.isfinite(amp) and np.isfinite(center) and np.isfinite(sigma) and sigma > 0:
+            t = np.linspace(center - 4 * sigma, center + 4 * sigma, 200)
+            t = t[(t >= 0) & (t <= len(y) - 1)]
+            plot.plot(x[0] + t, amp * np.exp(-0.5 * ((t - center) / sigma) ** 2),
+                      pen=pg.mkPen(TOL["red"], width=1.5))
 
     def _addRegions(self, plot):
         for key, color in (("roi", (68, 119, 170, 30)), ("noiseRegion", (238, 102, 119, 40))):

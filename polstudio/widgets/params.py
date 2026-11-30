@@ -1,7 +1,7 @@
 """Generic form for pipeline keyword arguments: bools as check boxes, everything else as YAML text."""
 import yaml
 from PyQt6.QtCore import pyqtSignal
-from PyQt6.QtWidgets import QCheckBox, QFormLayout, QHBoxLayout, QLineEdit, QWidget
+from PyQt6.QtWidgets import QCheckBox, QComboBox, QFormLayout, QHBoxLayout, QLineEdit, QWidget
 
 
 def toText(value):
@@ -66,25 +66,41 @@ class ParamForm(QWidget):
 
     toggles : dict key -> (default value, off value) for arguments that are switched off by a
         sentinel (``slopeLength=False``) and take a value when on.
+    choices : dict key -> {value: label} for arguments picked from a list (combo box).
     """
     changed = pyqtSignal()
 
-    def __init__(self, params=None, tooltips=None, toggles=None, parent=None):
+    def __init__(self, params=None, tooltips=None, toggles=None, choices=None, parent=None):
         super().__init__(parent)
         self._layout = QFormLayout(self)
         self._layout.setContentsMargins(0, 0, 0, 0)
         self._editors = {}
         self.tooltips = tooltips or {}
         self.toggles = toggles or {}
+        self.choices = choices or {}
         if params is not None:
             self.setParams(params)
+
+    @staticmethod
+    def _selectChoice(combo, value):
+        idx = combo.findData(value)
+        if idx < 0:  # a value outside the list (e.g. from an older session) stays selectable
+            combo.addItem(str(value), value)
+            idx = combo.count() - 1
+        combo.setCurrentIndex(idx)
 
     def setParams(self, params):
         while self._layout.rowCount():
             self._layout.removeRow(0)
         self._editors = {}
         for key, value in params.items():
-            if key in self.toggles:
+            if key in self.choices:
+                editor = QComboBox()
+                for choice, label in self.choices[key].items():
+                    editor.addItem(label, choice)
+                self._selectChoice(editor, value)
+                editor.currentIndexChanged.connect(self.changed)
+            elif key in self.toggles:
                 default, off = self.toggles[key]
                 editor = ToggleEdit(value, default, off)
                 editor.changed.connect(self.changed)
@@ -103,7 +119,9 @@ class ParamForm(QWidget):
 
     def setValue(self, key, value):
         editor = self._editors[key]
-        if isinstance(editor, ToggleEdit):
+        if isinstance(editor, QComboBox):
+            self._selectChoice(editor, value)
+        elif isinstance(editor, ToggleEdit):
             editor.setValue(value)
         elif isinstance(editor, QCheckBox):
             editor.setChecked(bool(value))
@@ -113,7 +131,9 @@ class ParamForm(QWidget):
     def params(self):
         out = {}
         for key, editor in self._editors.items():
-            if isinstance(editor, ToggleEdit):
+            if isinstance(editor, QComboBox):
+                out[key] = editor.currentData()
+            elif isinstance(editor, ToggleEdit):
                 out[key] = editor.value()
             elif isinstance(editor, QCheckBox):
                 out[key] = editor.isChecked()

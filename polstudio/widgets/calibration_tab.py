@@ -6,9 +6,10 @@ from PyQt6.QtCore import Qt, pyqtSignal
 from PyQt6.QtWidgets import (QComboBox, QGroupBox, QHBoxLayout, QLabel, QPushButton, QSplitter, QTabWidget,
                              QVBoxLayout, QWidget)
 
+from ..session import SIGNAL_BASES
 from .pandas_model import PandasModel, makeTableView
 from .params import ParamForm
-from .plot_grid import CYCLE, TOL
+from .plot_grid import CYCLE, TOL, basisStyle
 
 CAL_TOOLTIPS = {
     "bindingEnergy": "Subtracted from the photon energy (Calibrate(bindingEnergy=...))",
@@ -16,7 +17,11 @@ CAL_TOOLTIPS = {
     "transmissionPeakNo": "Peak used for the transmission coefficients",
     "setBeta": "β₂ of the reference distribution", "setPhi": "φ (deg) of the reference distribution",
     "setPlin": "Linear polarization of the reference distribution",
-    "intMethod": "Results column used as intensity (height, fwhm area, ...)",
+    "intMethod": "Signal of a peak the transmission coefficients are derived from. Use the same one in the "
+                 "polarization fit; the Gaussian ones need fitGaussians in the Peaks tab.",
+    "allBases": "Also compute the transmission from every other signal basis the results hold, to compare them "
+                "(plotted relative to their median) and to fit the polarization with each one. intMethod stays the "
+                "active calibration.",
 }
 
 
@@ -51,7 +56,7 @@ class CalibrationTab(QWidget):
 
         settings = QGroupBox("Calibration settings")
         settingsLayout = QVBoxLayout(settings)
-        self.form = ParamForm(self._formParams(), tooltips=CAL_TOOLTIPS)
+        self.form = ParamForm(self._formParams(), tooltips=CAL_TOOLTIPS, choices={"intMethod": SIGNAL_BASES})
         self.form.changed.connect(self.params)
         settingsLayout.addWidget(self.form)
         row = QHBoxLayout()
@@ -113,7 +118,7 @@ class CalibrationTab(QWidget):
     def _formParams(self):
         c = self.session.state["calibration"]
         return {k: c[k] for k in ("bindingEnergy", "peakNo", "transmissionPeakNo", "setBeta", "setPhi",
-                                  "setPlin", "intMethod")}
+                                  "setPlin", "intMethod", "allBases")}
 
     def params(self):
         self.session.state["calibration"].update(self.form.params())
@@ -149,7 +154,7 @@ class CalibrationTab(QWidget):
     def onCalibrationChanged(self, warnings=None):
         s = self.session
         self.energyParamModel.setDataFrame(s.energyCalib)
-        self.transModel.setDataFrame(s.transmissionCalib)
+        self.transModel.setDataFrame(s.transmissionComparison())
         lines = []
         if s.state["calibration"].get("file"):
             lines.append(f"File: {s.state['calibration']['file']}")
@@ -163,6 +168,12 @@ class CalibrationTab(QWidget):
             lines.append(f"Energy fits: {ok}/{len(s.energyCalib)} detectors")
         if s.transmissionCalib is not None:
             lines.append(f"Transmission: {len(s.transmissionCalib)} rows")
+            basis = meta.get("intMethod")
+            lines.append(f"Signal basis: {SIGNAL_BASES.get(basis, basis)}" if basis
+                         else "Signal basis: not recorded (older calibration)")
+            others = [SIGNAL_BASES.get(b, b) for b in s.transmissionByBasis if b != basis]
+            if others:
+                lines.append(f"Also made from: {', '.join(others)}")
         if warnings:
             lines.append("<b>Warning – the calibration was made with different loader settings:</b>")
             lines.extend(warnings)
@@ -188,6 +199,10 @@ class CalibrationTab(QWidget):
                 span = hi - lo
                 xs = np.linspace(lo - 0.2 * span, hi + 0.2 * span, 300)
                 self.energyPlot.plot(xs, s.energyOf(det, xs), pen=pg.mkPen(TOL["red"], width=2))
+        if len(s.transmissionByBasis) > 1:
+            self._drawTransmissionComparison()
+            return
+        self.transPlot.setLabel("left", "transmission coefficient")
         trans = s.transmissionCalib
         if trans is not None and len(trans):
             for k, (ee, group) in enumerate(trans.groupby("Electron Energy")):
@@ -195,3 +210,22 @@ class CalibrationTab(QWidget):
                 self.transPlot.plot(group["detector"].values, group["Transmission Coefficient"].values,
                                     pen=pg.mkPen(CYCLE[k % len(CYCLE)]), symbol="o",
                                     symbolBrush=CYCLE[k % len(CYCLE)], name=f"{ee:g} eV")
+
+    def _drawTransmissionComparison(self):
+        """Every signal basis's coefficients divided by their median over the detectors (the bases differ in scale;
+        the median, unlike the mean, ignores a detector without signal and a huge coefficient)."""
+        self.transPlot.setLabel("left", "transmission / median over detectors")
+        byBasis = self.session.transmissionByBasis
+        nEnergies = max(t["Electron Energy"].nunique() if "Electron Energy" in t else 1 for t in byBasis.values())
+        for basis, trans in byBasis.items():
+            color, _, symbol, _, penStyle = basisStyle(basis)
+            groups = trans.groupby("Electron Energy") if "Electron Energy" in trans else [(None, trans)]
+            for ee, group in groups:
+                group = group.sort_values("detector")
+                coef = group["Transmission Coefficient"].to_numpy(dtype=float)
+                finite = coef[np.isfinite(coef)]
+                mean = np.median(finite) if len(finite) else np.nan
+                name = SIGNAL_BASES.get(basis, basis) + (f" ({ee:g} eV)" if ee is not None and nEnergies > 1 else "")
+                self.transPlot.plot(group["detector"].values, coef / mean, name=name,
+                                    pen=pg.mkPen(color, width=1.5, style=penStyle), symbol=symbol, symbolSize=8,
+                                    symbolBrush=color, symbolPen=None)

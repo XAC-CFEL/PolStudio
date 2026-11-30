@@ -83,21 +83,48 @@ def main(dataDir, outDir):
 
     window.applySteps()
     wait(window, app)
+    # per-peak baseline + Gaussian fit, used as the signal basis for calibration and polarization
+    for key, value in (("slopeLength", 5), ("maxSlope", 4.0), ("fitGaussians", True)):
+        window.peaksTab.form.setValue(key, value)
     window.peaksTab.findRequested.emit(window.peaksTab.params())
     wait(window, app)
     assert window.session.results is not None and len(window.session.results), "no peaks"
+    assert window.session.results["gauss_area"].notna().any(), "no Gaussian fits"
     shot(window, app, outDir, "3_peaks", window.peaksTab)
     window.peaksTab.axisCombo.setCurrentIndex(1)
     shot(window, app, outDir, "3b_peaks_ns", window.peaksTab)
 
+    window.calibrationTab.form.setValue("intMethod", "gauss_area")
+    window.calibrationTab.form.setValue("allBases", True)
     window.computeTransmission()
     wait(window, app)
+    assert window.session.calibrationMeta.get("intMethod") == "gauss_area"
+    assert len(window.session.transmissionByBasis) == 4, "no transmission set for every signal basis"
     shot(window, app, outDir, "4_calibration", window.calibrationTab)
 
+    window.polarizationTab.form.setValue("intMethod", "gauss_area")
+    window.polarizationTab.form.setValue("allBases", True)
+    assert window.polarizationTab.params()["intMethod"] == "gauss_area"
     window.fitPolarization(window.polarizationTab.params())
+    assert window.session.polarization["settings"]["intMethod"] == "gauss_area"
+    assert len(window.session.polarizationByBasis) == 4, "not every signal basis fitted"
+    assert not any(f["warnings"] for f in window.session.polarizationByBasis.values())
+    assert window.polarizationTab.pointsModel.rowCount() > 0, "no fit points listed"
     window.fitRuns(window.polarizationTab.params())
     wait(window, app)
     assert window.session.runPolarization is not None and len(window.session.runPolarization), "no per-run fits"
+    # Auxiliary run data: colour by a numeric column, marker by a text column
+    runs = sorted(window.session.runPolarization["run"].unique())
+    auxFile = outDir / "aux_data.csv"
+    lines = ["Run;temperature;setting"] + [f"run{r};{20 + i};{'ab'[i % 2]}" for i, r in enumerate(runs)]
+    auxFile.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    window.polarizationTab.onAuxDataChanged(window.session.loadAuxData(auxFile))
+    assert window.session.state["auxData"]["runColumn"] == "Run"
+    assert "temperature" in window.session.runOverviewTable(), "aux data not joined"
+    tab = window.polarizationTab
+    tab.overviewColorCombo.setCurrentIndex(tab.overviewColorCombo.findData("temperature"))
+    tab.overviewMarkerCombo.setCurrentIndex(tab.overviewMarkerCombo.findData("setting"))
+    assert window.session.state["runOverview"] == {"x": "run", "color": "temperature", "marker": "setting"}
     window.heatmapTab.transmissionCheck.setChecked(True)
     shot(window, app, outDir, "5_polarization", window.polarizationTab)
     assert window.heatmapTab.parent() is window.polarizationTab.heatmapHost, "heatmap not shown on Polarization"
@@ -110,6 +137,8 @@ def main(dataDir, outDir):
     window.openSession(str(sessionDir))
     wait(window, app)
     assert window.session.results is not None and len(window.session.results)
+    assert window.session.auxData is not None, "aux data not restored"
+    assert window.session.state["runOverview"]["color"] == "temperature", "overview choices not restored"
     shot(window, app, outDir, "6_reopened", window.peaksTab)
     print("GUI SMOKE TEST PASSED")
     window.close()

@@ -1,12 +1,26 @@
 """Grid of pyqtgraph plots, one per detector, with optional time / energy axis labels."""
 import numpy as np
 import pyqtgraph as pg
+from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import QVBoxLayout, QWidget
 
 # Paul Tol bright palette (same as the pipeline's matplotlib plots)
 TOL = {"blue": "#4477AA", "cyan": "#66CCEE", "green": "#228833", "yellow": "#CCBB44",
        "red": "#EE6677", "purple": "#AA3377", "grey": "#BBBBBB", "black": "#000000"}
 CYCLE = [TOL[c] for c in ("blue", "red", "green", "yellow", "cyan", "purple", "grey", "black")]
+
+# One look per signal basis (intMethod), shared by the matplotlib and pyqtgraph plots:
+# colour, matplotlib marker, pyqtgraph symbol, matplotlib line style, Qt pen style
+BASIS_STYLE = {
+    "height": (TOL["blue"], "o", "o", "-", Qt.PenStyle.SolidLine),
+    "fwhm area": (TOL["red"], "s", "s", "--", Qt.PenStyle.DashLine),
+    "gauss_amplitude": (TOL["green"], "^", "t1", "-.", Qt.PenStyle.DashDotLine),
+    "gauss_area": (TOL["purple"], "D", "d", ":", Qt.PenStyle.DotLine),
+}
+
+
+def basisStyle(basis):
+    return BASIS_STYLE.get(basis, (TOL["grey"], "x", "x", "-", Qt.PenStyle.SolidLine))
 
 
 class MappedAxis(pg.AxisItem):

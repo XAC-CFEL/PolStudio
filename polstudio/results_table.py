@@ -29,11 +29,11 @@ from . import ROOT
 
 # Session state that describes the run selection or the GUI, not the analysis settings
 RUN_SPECIFIC_STATE = ("dataFolder", "files", "trainStart", "trainStop", "trainStep", "photonEnergy", "workers",
-                      "resultsTable")
+                      "resultsTable", "auxData", "runOverview")
 
-LEADING_COLUMNS = ["timestamp", "runs", "Plin", "Plin error", "phi", "phi error", "scale", "beta2", "beta2 error",
+LEADING_COLUMNS = ["timestamp", "runs", "Plin", "Plin error", "phi", "phi error", "scale", "chi2red", "beta2", "beta2 error",
                    "photon energy", "peakNo", "intMethod", "beta", "fitBeta", "setPlin", "setPhi",
-                   "useTransmission", "Ebind", "detectors", "nDetectors", "nPeaks", "nTraces", "files",
+                   "useTransmission", "errorSource", "weightByError", "Ebind", "detectors", "nDetectors", "nPeaks", "nTraces", "files",
                    "trainStart", "trainStop", "trainStep", "trainId min", "trainId max", "nTrains",
                    "config", "calibration", "calibration source", "polstudio", "tofpipeline"]
 
@@ -74,18 +74,22 @@ class ResultsTable:
         energy, trans = session.energyCalib, session.transmissionCalib
         if (energy is None or not len(energy)) and (trans is None or not len(trans)):
             return ""
+        byBasis = session.transmissionByBasis
         content = json.dumps(_jsonable({
             "energy": None if energy is None else json.loads(energy.to_json(orient="records")),
             "transmission": None if trans is None else json.loads(trans.to_json(orient="records")),
+            "transmissionByBasis": {b: json.loads(t.to_json(orient="records")) for b, t in byBasis.items()},
             "meta": session.calibrationMeta}), sort_keys=True, default=str)
         target = self.folder / "calibrations" / f"calibration_{_hash(content)}.json"
         if not target.exists():
             target.parent.mkdir(parents=True, exist_ok=True)
-            saveCalibration(target, energyParam=energy, transmissionParam=trans, meta=session.calibrationMeta)
+            saveCalibration(target, energyParam=energy, transmissionParam=trans, meta=session.calibrationMeta,
+                            transmissionByBasis=byBasis)
         return target.relative_to(self.folder).as_posix()
 
-    def row(self, session):
-        pol = session.polarization
+    def row(self, session, pol=None):
+        """Table row of one polarization fit (default: the session's main fit)."""
+        pol = pol if pol is not None else session.polarization
         if pol is None:
             raise ValueError("No polarization fit to save – fit first")
         s, results = session.state, session.results
@@ -99,7 +103,7 @@ class ResultsTable:
             "runs": ";".join(str(r) for r in runs),
             "Plin": params.get("Plin"), "Plin error": errors.get("Plin"),
             "phi": params.get("phi"), "phi error": errors.get("phi"),
-            "scale": params.get("scale"),
+            "scale": params.get("scale"), "chi2red": pol.get("chi2red"),
             "beta2": params.get("beta2", settings.get("beta")), "beta2 error": errors.get("beta2"),
             "photon energy": float(used["Photon Energy"].median()) if "Photon Energy" in used and len(used) else None,
             "detectors": ";".join(str(d) for d in sorted(session.resultsDetectors)),
@@ -116,17 +120,21 @@ class ResultsTable:
             "calibration source": s["calibration"].get("file") or "",
             "polstudio": _gitCommit(ROOT), "tofpipeline": _gitCommit(ROOT / "ToFPipeline"),
         }
-        for key in ("peakNo", "intMethod", "beta", "fitBeta", "setPlin", "setPhi", "useTransmission", "Ebind"):
+        for key in ("peakNo", "intMethod", "beta", "fitBeta", "setPlin", "setPhi", "useTransmission",
+                    "errorSource", "weightByError", "Ebind"):
             row[key] = settings.get(key, s["polarization"].get(key))
         return row
 
     def append(self, session):
-        """Append the session's current polarization fit. Returns the new row."""
-        row = self.row(session)
+        """Append the session's current polarization fit, one row per signal basis when it fitted several.
+        Returns the new rows (the main fit first)."""
+        fits = list(session.polarizationByBasis.values()) or [session.polarization]
+        rows = [self.row(session, fit) for fit in fits]
         self.folder.mkdir(parents=True, exist_ok=True)
-        table = pd.concat([self.read(), pd.DataFrame([row])], ignore_index=True)
+        existing = self.read()
+        table = pd.concat([existing, pd.DataFrame(rows)], ignore_index=True) if len(existing) else pd.DataFrame(rows)
         columns = LEADING_COLUMNS + [c for c in table.columns if c not in LEADING_COLUMNS]
         tmp = self.path.with_suffix(".tmp")
         table[columns].to_csv(tmp, index=False)
         tmp.replace(self.path)   # never leave a half-written table behind
-        return row
+        return rows

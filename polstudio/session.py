@@ -8,6 +8,7 @@ so an analysis can also be reproduced headlessly from a saved session folder.
 import copy
 import datetime
 import json
+import re
 import subprocess
 from pathlib import Path
 
@@ -49,13 +50,92 @@ DEFAULT_STEPS = [
 
 DEFAULT_PEAK_PARAMS = {"threshold": 0.2, "peakNo": 1, "roi": [None, None], "distanceFactor": 2,
                        "widthFraction": 0.5, "symmetric": False, "minWidth": False, "slopeLength": False,
-                       "maxSlope": False, "slopeStartHeight": None, "noiseRegion": [0, 100]}
+                       "maxSlope": False, "slopeStartHeight": None, "noiseRegion": [0, 100],
+                       "fitGaussians": False, "gaussUpperHalf": True, "gaussRoiWidth": None}
+
+# Peak parameters for PeakFinder.fitGaussians (run after PeakFinder.process), not passed to process
+GAUSS_KEYS = ("fitGaussians", "gaussUpperHalf", "gaussRoiWidth")
+
+# Signal of a peak used for the transmission calibration and the polarization fit (intMethod):
+# results column -> label. The Gaussian columns come from PeakFinder.fitGaussians.
+SIGNAL_BASES = {"height": "peak height", "fwhm area": "trace area (FWHM)",
+                "gauss_amplitude": "Gaussian height", "gauss_area": "Gaussian area"}
+GAUSS_BASES = ("gauss_amplitude", "gauss_area")
+
+
+# Where the 1-sigma error of a peak signal comes from: value of the errorSource parameter -> label
+ERROR_SOURCES = {"stack": "spread between stacks", "noise": "noise floor"}
+
+# Auxiliary data: a table with one row per run (any columns), joined to the per-run polarization results.
+# The run column is found by name (first match, case-insensitive) unless chosen explicitly.
+AUX_RUN_COLUMNS = ("run", "daq_run", "run number", "runnumber", "run_number", "run no", "runno", "scan")
+AUX_FILE_FILTER = "Tables (*.csv *.tsv *.txt *.dat *.xlsx *.xls);;All files (*)"
+
+
+def readAuxTable(path):
+    """Read a table of auxiliary run data: CSV/TSV/whitespace text (delimiter detected) or Excel."""
+    path = Path(path)
+    if path.suffix.lower() in (".xlsx", ".xls"):
+        return pd.read_excel(path)
+    table = pd.read_csv(path, sep=None, engine="python", comment="#", skipinitialspace=True)
+    table.columns = [str(c).strip() for c in table.columns]
+    return table
+
+
+def guessRunColumn(columns):
+    names = {str(c).strip().lower(): c for c in columns}
+    for name in AUX_RUN_COLUMNS:
+        if name in names:
+            return names[name]
+    return next(iter(columns), None)
+
+
+def runNumbers(values):
+    """Run numbers from a column: numbers, or the last number in text such as 'run44' or 'scan_0044.nxs'."""
+    values = pd.Series(values)
+    numeric = pd.to_numeric(values, errors="coerce")
+    fromText = pd.to_numeric(values.astype(str).map(lambda v: (re.findall(r"\d+", v) or [None])[-1]),
+                             errors="coerce")
+    return numeric.fillna(fromText).round().astype("Int64")
+
+
+# Peaks of the same run, detector, peak and pulse: their train stacks are repeated measurements of one signal
+STACK_GROUP = ("daq_run", "detector", "peakNo", "pulseId")
+
+
+def errorColumn(basis, source="noise"):
+    """Results column with the 1-sigma error of a signal basis: "height error", "gauss_area error", ... from the
+    noise floor, "height stack error", ... from the spread between stacks."""
+    return f"{basis} stack error" if source == "stack" else f"{basis} error"
+
+
+def stackErrors(results):
+    """
+    Add "<basis> stack error" for every signal basis: the standard deviation of that signal over the train stacks of
+    the same run, detector, peak and pulse, i.e. the error of one stack. Unlike the noise floor it contains every
+    shot-to-shot fluctuation of the peak (pulse energy, counting statistics of the electrons, baseline noise). Needs
+    at least two stacks per group (NaN otherwise); "nStacks" is the number of stacks in the group.
+    """
+    if results is None or len(results) == 0:
+        return results
+    results = results.copy()
+    keys = [k for k in STACK_GROUP if k in results]
+    groups = results.groupby(keys, dropna=False)
+    for basis in SIGNAL_BASES:
+        if basis in results:
+            results[errorColumn(basis, "stack")] = groups[basis].transform("std")
+    results["nStacks"] = groups["height"].transform("count")
+    return results
 
 # Peak arguments that are off via a sentinel and take a value when on: key -> (value when switched on, off value)
 PEAK_TOGGLES = {"slopeLength": (5, False), "maxSlope": (4.0, False), "slopeStartHeight": (0.5, None)}
 
 DEFAULT_POL_PARAMS = {"peakNo": 0, "beta": 2.0, "setPlin": None, "setPhi": None, "fitBeta": False,
-                      "intMethod": "height", "useTransmission": True, "Ebind": 0.0}
+                      "intMethod": "height", "useTransmission": True, "Ebind": 0.0,
+                      "allBases": False, "errorSource": "stack", "weightByError": False}
+
+# Polarization parameters handled by the session, not passed to Fitter.pol
+POL_SESSION_KEYS = ("useTransmission", "Ebind", "allBases", "errorSource", "weightByError")
 
 LOADER_KEYS_FOR_CALIBRATION = ("pulseOffset", "pulsePeriod", "pulseWindow", "sampleShift", "baselineRegion")
 
@@ -101,6 +181,15 @@ def forEachRun(data, fn, separateRuns=True):
         part = fn(data.isel(pulse=np.nonzero(runs == run)[0]))
         parts.append(part.assign_coords(daq_run=("pulse", np.full(part.sizes["pulse"], run))))
     return xr.concat(parts, dim="pulse")
+
+
+def findPeaksIn(data, peakConfig, processArgs, gaussArgs=None):
+    """PeakFinder.process on data, then PeakFinder.fitGaussians with gaussArgs (None: no fit). Returns the results."""
+    pf = PeakFinder(data, config=peakConfig)
+    pf.process(**processArgs)
+    if gaussArgs is not None and isinstance(pf.results, pd.DataFrame) and len(pf.results):
+        pf.fitGaussians(**gaussArgs)
+    return pf.results
 
 
 def runStepChain(data, steps, peakConfig=None, pulseEnergy=None, log=print, separateRuns=False):
@@ -156,10 +245,18 @@ class AnalysisSession:
         if state:
             state = copy.deepcopy(state)
             # Keep defaults for parameters added after the session was saved
-            for key in ("peaks", "calibration", "polarization", "resultsTable"):
+            for key in ("peaks", "calibration", "polarization", "resultsTable", "auxData", "runOverview"):
                 if isinstance(state.get(key), dict):
                     state[key] = {**self.state[key], **state[key]}
             self.state.update(state)
+        # User-provided per-run data: kept across reset() like a setting
+        self.auxData = None
+        auxFile = self.state["auxData"].get("file")
+        if auxFile and Path(auxFile).exists():
+            try:
+                self.loadAuxData(auxFile, self.state["auxData"].get("runColumn"))
+            except Exception as e:
+                print(f"Could not reload the auxiliary data {auxFile}: {type(e).__name__}: {e}")
         self.reset()
 
     # ------------------------------------------------------------------ state
@@ -177,11 +274,14 @@ class AnalysisSession:
             "photonEnergy": {},          # {run: eV} overrides
             "calibration": {"bindingEnergy": 0.0, "peakNo": 1, "transmissionPeakNo": 0,
                             "setBeta": 2.0, "setPhi": 0.0, "setPlin": 0.0, "intMethod": "height",
-                            "file": None},
+                            "allBases": False, "file": None},
             "polarization": copy.deepcopy(DEFAULT_POL_PARAMS),
             "separateRuns": False,       # preprocess every run on its own instead of treating all runs as one
             "workers": 0,                # worker processes per detector; 0 = auto, 1 = no pool
             "resultsTable": {"file": None, "auto": False},   # polarization results table (results_table.py)
+            "auxData": {"file": None, "runColumn": None},    # auxiliary per-run data (loadAuxData)
+            # per-run overview plot: x axis, colour and marker taken from these columns ("" = none)
+            "runOverview": {"x": "run", "color": "intMethod", "marker": "intMethod"},
         }
 
     def reset(self):
@@ -196,8 +296,10 @@ class AnalysisSession:
         self.results = None
         self.energyCalib = None
         self.transmissionCalib = None
+        self.transmissionByBasis = {}    # {intMethod: transmission table}, the active one included
         self.calibrationMeta = {}
         self.polarization = None   # dict with params / errors
+        self.polarizationByBasis = {}      # {intMethod: fit} with allBases (the main fit included)
         self.runPolarization = None        # fitPolarizationPerRun: DataFrame, one row per run
         self.runPolarizationInputs = None
         self.calibrateObj = None
@@ -369,7 +471,7 @@ class AnalysisSession:
     @staticmethod
     def _peakArguments(params):
         """PeakFinder.process kwargs from the GUI parameters (the stored parameters stay untouched)."""
-        params = dict(params)
+        params = {k: v for k, v in params.items() if k not in GAUSS_KEYS}
         roi = params.get("roi") or [None, None]
         params["roi"] = [None if v in ("", None) else int(v) for v in roi]
         # The baseline walk needs both slopeLength and maxSlope, but process() starts it when either is set
@@ -379,16 +481,32 @@ class AnalysisSession:
             print(f"Per-peak baseline: {missing} not set, using {params[missing]}")
         return params
 
+    @staticmethod
+    def _gaussArguments(params):
+        """PeakFinder.fitGaussians kwargs from the GUI parameters, or None when the fit is off.
+        The fit runs on each peak's own baseline (the one its height and fwhm area were measured on), with the noise
+        floor as the error of every sample, so the Gaussian errors are the noise propagated through the fit like the
+        height / fwhm area errors (without a noiseRegion they fall back to the fit residuals)."""
+        if not params.get("fitGaussians"):
+            return None
+        width = params.get("gaussRoiWidth")
+        return {"useUpperHalf": bool(params.get("gaussUpperHalf", True)),
+                "roiWidthMultiplier": None if width in (None, "", False) else float(width), "baseline": "peak",
+                "sigmaColumn": "height error"}
+
     def _computeResults(self, data, log=print):
-        """Peak finding on data (any subset of detectors); returns enriched results."""
+        """Peak finding (and the Gaussian fit) on data (any subset of detectors); returns enriched results."""
         args = self._peakArguments(self.state["peaks"])
+        gaussArgs = self._gaussArguments(self.state["peaks"])
         if self.nWorkers() > 1 and data.sizes["detector"] > 1:
             from . import parallel
-            results = parallel.findPeaks(self, self.executor(), data, args, log=log)
+            results = parallel.findPeaks(self, self.executor(), data, args, gaussArgs, log=log)
         else:
-            pf = PeakFinder(data, config=self.config["PeakFinder"])
-            pf.process(**args)
-            results = pf.results
+            results = findPeaksIn(data, self.config["PeakFinder"], args, gaussArgs)
+        if gaussArgs is not None and results is not None and len(results) and "gauss_amplitude" in results:
+            failed = int(results["gauss_amplitude"].isna().sum())
+            if failed:
+                log(f"Gaussian fit failed for {failed}/{len(results)} peaks (left as NaN)")
         return self.enrichResults(results)
 
     def findPeaks(self, params=None, data=None):
@@ -423,7 +541,9 @@ class AnalysisSession:
         trans = self.transmissionCalib
         return json.dumps(_jsonable({"params": self.state["polarization"], "results": self.productSig.get("results"),
                                      "detectors": sorted(self.resultsDetectors),
-                                     "transmission": None if trans is None else trans.to_json()}),
+                                     "transmission": None if trans is None else trans.to_json(),
+                                     "transmissionByBasis": {b: t.to_json() for b, t in
+                                                             sorted(self.transmissionByBasis.items())}}),
                           sort_keys=True, default=str)
 
     def polarizationIsCurrent(self):
@@ -517,6 +637,7 @@ class AnalysisSession:
         fit = False
         if self.polarization is not None and not self.polarizationIsCurrent():
             self.polarization = None
+            self.polarizationByBasis = {}
             actions.append("polarization fit outdated")
         if level >= LEVEL_POLARIZATION and self.results is not None and len(self.results):
             fit = self.polarization is None
@@ -543,7 +664,8 @@ class AnalysisSession:
         return "\n".join(lines)
 
     def enrichResults(self, results):
-        """Add Angles, daq_run and Photon Energy columns (needed by Calibrate / Fitter / Plotter)."""
+        """Add Angles, daq_run and Photon Energy columns (needed by Calibrate / Fitter / Plotter) and the errors from
+        the spread between stacks (stackErrors)."""
         if results is None or len(results) == 0:
             return results
         results = results.drop(columns=[c for c in ("Angles", "daq_run", "Photon Energy") if c in results])
@@ -552,7 +674,7 @@ class AnalysisSession:
         if pe is not None:
             # Stacked results carry the first trainId of each block, which is in this table
             results = results.merge(pe, on="trainId", how="left")
-        return results
+        return stackErrors(results)
 
     def _photonEnergyTable(self):
         """Loader's trainId / daq_run / Photon Energy table with the overrides applied, or None."""
@@ -620,20 +742,50 @@ class AnalysisSession:
         self._updateCalibrationMeta(bindingEnergy=bindingEnergy, energyPeakNo=peakNo)
         return self.energyCalib
 
+    def availableBases(self):
+        """Signal bases the peak results hold values for, in SIGNAL_BASES order."""
+        if self.results is None:
+            return []
+        return [b for b in SIGNAL_BASES if b in self.results and self.results[b].notna().any()]
+
     def computeTransmission(self, peakNo=None, setBeta=None, setPhi=None, setPlin=None, intMethod=None,
-                            bindingEnergy=None):
+                            bindingEnergy=None, allBases=None, log=print):
+        """
+        Transmission coefficients from the signal basis intMethod (the active calibration). With allBases the
+        coefficients of every other available basis are computed too (transmissionByBasis), to compare them and
+        to fit the polarization with each basis.
+        """
         c = self.state["calibration"]
         self._requireResults()
         bindingEnergy = c["bindingEnergy"] if bindingEnergy is None else bindingEnergy
-        cal = Calibrate(self.results.copy(), config=self.config["Calibrate"], bindingEnergy=bindingEnergy)
-        cal.transmission(peakNo=c["transmissionPeakNo"] if peakNo is None else peakNo,
-                         setBeta=c["setBeta"] if setBeta is None else setBeta,
-                         setPhi=c["setPhi"] if setPhi is None else setPhi,
-                         setPlin=c["setPlin"] if setPlin is None else setPlin,
-                         intMethod=c["intMethod"] if intMethod is None else intMethod)
-        self.calibrateObj = cal
-        self.transmissionCalib = cal.transmissionParam
-        self._updateCalibrationMeta(bindingEnergy=bindingEnergy)
+        intMethod = c["intMethod"] if intMethod is None else intMethod
+        allBases = c.get("allBases") if allBases is None else allBases
+        self._requireBasis(intMethod)
+        bases = [intMethod] + ([b for b in self.availableBases() if b != intMethod] if allBases else [])
+        if allBases:
+            missing = [SIGNAL_BASES[b] for b in SIGNAL_BASES if b not in bases]
+            if missing:
+                log(f"Transmission: no values for {', '.join(missing)} (fitGaussians off?), skipped")
+        byBasis = {}
+        for basis in bases:
+            cal = Calibrate(self.results.copy(), config=self.config["Calibrate"], bindingEnergy=bindingEnergy)
+            cal.transmission(peakNo=c["transmissionPeakNo"] if peakNo is None else peakNo,
+                             setBeta=c["setBeta"] if setBeta is None else setBeta,
+                             setPhi=c["setPhi"] if setPhi is None else setPhi,
+                             setPlin=c["setPlin"] if setPlin is None else setPlin,
+                             intMethod=basis)
+            byBasis[basis] = cal.transmissionParam
+            if basis == intMethod:
+                self.calibrateObj = cal
+        self.transmissionCalib = byBasis[intMethod]
+        self.transmissionByBasis = byBasis
+        self._updateCalibrationMeta(bindingEnergy=bindingEnergy, intMethod=intMethod, bases=list(byBasis))
+        return self.transmissionCalib
+
+    def transmissionComparison(self):
+        """All transmission sets in one table with an intMethod column (None without a calibration)."""
+        if self.transmissionByBasis:
+            return pd.concat([t.assign(intMethod=b) for b, t in self.transmissionByBasis.items()], ignore_index=True)
         return self.transmissionCalib
 
     def _updateCalibrationMeta(self, **kwargs):
@@ -647,11 +799,44 @@ class AnalysisSession:
             **_jsonable(kwargs),
         })
 
+    def _requireBasis(self, intMethod):
+        """Raise a readable error when the results have no column for the signal basis intMethod."""
+        if intMethod in self.results:
+            return
+        if intMethod in GAUSS_BASES:
+            raise ValueError(f"'{SIGNAL_BASES[intMethod]}' needs the Gaussian fit: tick fitGaussians in the Peaks tab "
+                             "and find the peaks again")
+        raise ValueError(f"The peak results have no column {intMethod!r}; use one of "
+                         + ", ".join(f"{k!r} ({v})" for k, v in SIGNAL_BASES.items()))
+
+    def transmissionFor(self, intMethod):
+        """
+        (transmission table, warning) for a fit with the signal basis intMethod: the set made from that basis,
+        otherwise the active calibration with a warning when it is known to come from another basis.
+        (None, None) without a transmission calibration.
+        """
+        if intMethod in self.transmissionByBasis and len(self.transmissionByBasis[intMethod]):
+            return self.transmissionByBasis[intMethod], None
+        if self.transmissionCalib is None or not len(self.transmissionCalib):
+            return None, None
+        return self.transmissionCalib, self.basisWarning(intMethod)
+
+    def basisWarning(self, intMethod, useTransmission=True):
+        """Warning text when no transmission set was made from intMethod and the active one comes from another
+        basis, else None."""
+        calBasis = (self.calibrationMeta or {}).get("intMethod")
+        if (not useTransmission or self.transmissionCalib is None or calBasis is None or calBasis == intMethod
+                or intMethod in self.transmissionByBasis):
+            return None
+        return (f"The transmission calibration was made from '{SIGNAL_BASES.get(calBasis, calBasis)}', the fit uses "
+                f"'{SIGNAL_BASES.get(intMethod, intMethod)}': the coefficients do not match this signal "
+                "(tick allBases in the Calibration tab to make a set for every basis)")
+
     def saveCalibration(self, path):
         if self.energyCalib is None and self.transmissionCalib is None:
             raise ValueError("No calibration to save")
         saveCalibration(path, energyParam=self.energyCalib, transmissionParam=self.transmissionCalib,
-                        meta=self.calibrationMeta)
+                        meta=self.calibrationMeta, transmissionByBasis=self.transmissionByBasis)
         self.state["calibration"]["file"] = str(path)
         return path
 
@@ -661,6 +846,10 @@ class AnalysisSession:
         self.energyCalib = content["energy"]
         self.transmissionCalib = content["transmission"]
         self.calibrationMeta = content.get("meta", {}) or {}
+        self.transmissionByBasis = dict(content.get("transmissionByBasis") or {})
+        basis = self.calibrationMeta.get("intMethod")
+        if not self.transmissionByBasis and basis and self.transmissionCalib is not None:
+            self.transmissionByBasis = {basis: self.transmissionCalib}
         self.state["calibration"]["file"] = str(path)
         warnings = []
         stored = self.calibrationMeta.get("loader", {})
@@ -705,57 +894,203 @@ class AnalysisSession:
             return energyCalibFunc(np.asarray(samples, dtype=float), *p)
 
     # ------------------------------------------------------------------ polarization
-    def fitPolarization(self, params=None, ax=None):
+    def fitBases(self, params):
+        """Signal bases a fit with these parameters uses: intMethod first, with allBases every other available one."""
+        main = params.get("intMethod") or "height"
+        if not params.get("allBases"):
+            return [main]
+        return [main] + [b for b in self.availableBases() if b != main]
+
+    def fitPolarization(self, params=None, log=print):
+        """
+        Fit the polarization with intMethod (self.polarization); with allBases also with every other available
+        signal basis (self.polarizationByBasis, the main fit included). Returns the main fit.
+        """
         params = dict(params or self.state["polarization"])
         self.state["polarization"] = dict(params)
         self._requireResults()
-        self.polarization = self._fitPolarization(self.results, params, ax=ax)
+        bases = self.fitBases(params)
+        fits = {}
+        for basis in bases:
+            try:
+                fits[basis] = self._fitPolarization(self.results, {**params, "intMethod": basis})
+            except Exception as e:
+                if basis == bases[0]:
+                    raise
+                log(f"Polarization fit with {SIGNAL_BASES.get(basis, basis)} failed: {type(e).__name__}: {e}")
+        self.polarization = fits[bases[0]]
+        self.polarizationByBasis = fits
         self.polarizationInputs = self._polarizationSignature()
         return self.polarization
 
-    def _fitPolarization(self, results, params, ax=None):
-        """Fitter.pol on results; returns {"params", "errors", "settings"}."""
+    def _fitPolarization(self, results, params):
+        """
+        Fitter.pol on results with one signal basis (params["intMethod"]). Returns {"params", "errors", "settings",
+        "warnings", "points"}; points holds the fitted values per detector (signal, its 1-sigma error from
+        errorSource, the transmission coefficient and both after the correction).
+        """
         params = dict(params)
-        useTransmission = params.pop("useTransmission", True)
-        transParam = self.transmissionCalib if (useTransmission and self.transmissionCalib is not None
-                                                and len(self.transmissionCalib)) else None
-        fitter = Fitter(results, config=self.config.get("Fitter"), Ebind=params.pop("Ebind", 0.0))
-        # Same orientation as every other polar plot here (0° on the right, counter-clockwise);
-        # Fitter.pol defaults to 0° at the top
-        plotArgs = {"orientation": "E", "direction": 1}
-        fitParams, errors = fitter.pol(transParam=transParam, plot=ax is not None, ax=ax, savename=False,
-                                       show=False, **{**plotArgs, **params})
+        session = {k: params.pop(k, DEFAULT_POL_PARAMS[k]) for k in POL_SESSION_KEYS}
+        basis = params.get("intMethod") or "height"
+        params["intMethod"] = basis
+        self._requireBasis(basis)
+        source = session["errorSource"] if session["errorSource"] in ERROR_SOURCES else "stack"
+        errCol = errorColumn(basis, source)
+        if source == "stack" and errCol not in results:
+            results = stackErrors(results)           # results from before the stack errors existed
+        if errCol not in results:
+            # Older results without errors: no error bars rather than the noise amplitude of another signal
+            results = results.assign(**{errCol: np.nan})
+        used = results[results["peakNo"] == (params.get("peakNo") or 0)]
+        warnings = []
+        if source == "stack" and not used[errCol].notna().any():
+            # A single stack per run / detector / pulse has no spread: fall back to the noise floor (a lower limit)
+            warnings.append(f"No spread between stacks for '{SIGNAL_BASES.get(basis, basis)}' (one stack per run, "
+                            "detector and pulse): the noise floor is used instead, which misses the shot-to-shot "
+                            "fluctuations. Set a trainStackSize that leaves several stacks (≥ 5) for real errors.")
+            source, errCol = "noise", errorColumn(basis, "noise")
+            if errCol not in results:
+                results = results.assign(**{errCol: np.nan})
+        if not used[errCol].notna().any() if errCol in used else True:
+            message = (f"No noise-floor errors for '{SIGNAL_BASES.get(basis, basis)}': find the peaks again "
+                       "(errors need a noiseRegion; the Gaussian ones need fitGaussians)")
+            if session["weightByError"]:
+                raise ValueError(message)
+            warnings.append(message)
+        elif source == "stack" and "nStacks" in used and used["nStacks"].median() < 5:
+            warnings.append(f"The spread between stacks comes from only {int(used['nStacks'].median())} stacks per "
+                            "detector: a rough error estimate")
+        transParam, warning = self.transmissionFor(basis) if session["useTransmission"] else (None, None)
+        if warning:
+            warnings.append(warning)
+        fitter = Fitter(results, config=self.config.get("Fitter"), Ebind=session["Ebind"])
+        fitParams, errors = fitter.pol(transParam=transParam, plot=False, savename=False, show=False,
+                                       errorColumn=errCol, weightByNoise=bool(session["weightByError"]), **params)
         names = ["Plin", "phi", "scale"] + (["beta2"] if params.get("fitBeta") else [])
+        data = fitter.polData
+        points = pd.DataFrame({
+            "detector": data["detector"].astype(int), "angle": data["Angles"].astype(float),
+            "signal": data[basis].astype(float), "error": data[errCol].astype(float),
+            "transmission": data["Transmission Coefficient"].astype(float),
+            "corrected": data["calibValue"].astype(float), "corrected error": data["sigma"].astype(float)})
+        fitValues = {n: float(v) for n, v in zip(names, fitParams)}
         return {
-            "params": {n: float(v) for n, v in zip(names, fitParams)},
+            "params": fitValues,
             "errors": {n: float(e) for n, e in zip(names, errors)},
-            "settings": _jsonable({**params, "useTransmission": useTransmission and transParam is not None}),
+            "chi2red": self._reducedChi2(points, fitValues, params, len(fitParams) - sum(
+                params.get(k) is not None for k in ("setPlin", "setPhi"))),
+            "settings": _jsonable({**params, "useTransmission": transParam is not None, "errorSource": source,
+                                   "weightByError": bool(session["weightByError"]), "Ebind": session["Ebind"]}),
+            "warnings": warnings,
+            "points": _jsonable(points.to_dict(orient="list")),
         }
 
+    @staticmethod
+    def _reducedChi2(points, fit, params, nFree):
+        """χ²/dof of the fitted points with their 1-sigma errors (None without errors): about 1 when the errors
+        explain the scatter, much larger when the points scatter more than their errors."""
+        from ToFPipeline import polarization_model
+        sigma = points["corrected error"].to_numpy(dtype=float)
+        ok = np.isfinite(sigma) & (sigma > 0)
+        dof = int(ok.sum()) - nFree
+        if dof <= 0:
+            return None
+        beta2 = fit.get("beta2", params.get("beta", 2.0))
+        model = polarization_model(np.deg2rad(points["angle"].to_numpy(dtype=float)[ok]), fit["Plin"],
+                                   np.deg2rad(fit["phi"]), beta2, fit["scale"])
+        residual = (points["corrected"].to_numpy(dtype=float)[ok] - model) / sigma[ok]
+        return float(np.sum(residual ** 2) / dof)
+
     def fitPolarizationPerRun(self, params=None, log=print):
-        """Fit every run of the peak results (daq_run) on its own. Returns a DataFrame with one row per run."""
+        """Fit every run of the peak results (daq_run) on its own. Returns a DataFrame with one row per run (and per
+        signal basis with allBases)."""
         params = dict(params or self.state["polarization"])
         self.state["polarization"] = dict(params)
         self._requireResults()
         if "daq_run" not in self.results or self.results["daq_run"].isna().all():
             raise ValueError("The peak results carry no run numbers")
+        bases = self.fitBases(params)
+        for basis in bases:
+            warning = self.basisWarning(basis, params.get("useTransmission", True))
+            if warning:
+                log(f"Warning: {warning}")
         rows = []
         for run, group in self.results.groupby("daq_run"):
-            row = {"run": int(run), "photon energy": group["Photon Energy"].median() if "Photon Energy" in group
-                   else np.nan, "nDetectors": group["detector"].nunique(),
-                   "nTraces": group.groupby(["trainId", "pulseId"]).ngroups}
-            try:
-                fit = self._fitPolarization(group, params)
-                for name, value in fit["params"].items():
-                    row[name] = value
-                    row[f"{name} error"] = fit["errors"].get(name)
-            except Exception as e:
-                row["error"] = f"{type(e).__name__}: {e}"
-                log(f"Run {int(run)}: polarization fit failed: {row['error']}")
-            rows.append(row)
+            for basis in bases:
+                row = {"run": int(run), "intMethod": basis,
+                       "photon energy": group["Photon Energy"].median() if "Photon Energy" in group else np.nan,
+                       "nDetectors": group["detector"].nunique(),
+                       "nTraces": group.groupby(["trainId", "pulseId"]).ngroups}
+                try:
+                    fit = self._fitPolarization(group, {**params, "intMethod": basis})
+                    for name, value in fit["params"].items():
+                        row[name] = value
+                        row[f"{name} error"] = fit["errors"].get(name)
+                    row["chi2red"] = fit.get("chi2red")
+                except Exception as e:
+                    row["error"] = f"{type(e).__name__}: {e}"
+                    log(f"Run {int(run)} ({SIGNAL_BASES.get(basis, basis)}): polarization fit failed: {row['error']}")
+                rows.append(row)
         self.runPolarization = pd.DataFrame(rows)
         self.runPolarizationInputs = self._polarizationSignature()
         return self.runPolarization
+
+    # ------------------------------------------------------------------ auxiliary run data
+    def loadAuxData(self, source, runColumn=None):
+        """
+        Auxiliary data for the runs: a file (or DataFrame) with a run column and any other columns (e.g. sample
+        temperature, polarizer angle, undulator setting). It is joined to the per-run polarization results, whose
+        overview plot can be coloured / marked by any of its columns. Returns a list of warnings.
+        """
+        table = source.copy() if isinstance(source, pd.DataFrame) else readAuxTable(source)
+        if table.empty or not len(table.columns):
+            raise ValueError("The table is empty")
+        runColumn = runColumn if runColumn in table.columns else guessRunColumn(table.columns)
+        runs = runNumbers(table[runColumn])
+        if runs.isna().all():
+            raise ValueError(f"No run numbers in column '{runColumn}'")
+        self.auxData = table
+        self.state["auxData"] = {"file": None if isinstance(source, pd.DataFrame) else str(Path(source).resolve()),
+                                 "runColumn": runColumn}
+        warnings = []
+        if runs.isna().any():
+            warnings.append(f"{int(runs.isna().sum())} rows without a run number in '{runColumn}' are ignored")
+        if runs.dropna().duplicated().any():
+            warnings.append(f"Runs listed more than once (first row used): "
+                            f"{sorted(int(r) for r in runs[runs.duplicated()].dropna().unique())}")
+        return warnings
+
+    def setAuxRunColumn(self, runColumn):
+        """Take the run numbers of the loaded auxiliary data from another column."""
+        fileName = self.state["auxData"].get("file")
+        warnings = self.loadAuxData(self.auxData, runColumn)
+        self.state["auxData"]["file"] = fileName
+        return warnings
+
+    def clearAuxData(self):
+        self.auxData = None
+        self.state["auxData"] = {"file": None, "runColumn": None}
+
+    def auxByRun(self):
+        """Auxiliary data indexed by run (one row per run, columns renamed where they clash with the fit table)."""
+        if self.auxData is None:
+            return None
+        runColumn = self.state["auxData"].get("runColumn")
+        table = self.auxData.assign(run=runNumbers(self.auxData[runColumn]))
+        table = table.dropna(subset=["run"]).drop_duplicates("run").astype({"run": int}).set_index("run")
+        table = table.drop(columns=[runColumn], errors="ignore")
+        fitColumns = set(self.runPolarization.columns) if self.runPolarization is not None else set()
+        return table.rename(columns={c: f"{c} (aux)" for c in table.columns if c in fitColumns})
+
+    def runOverviewTable(self):
+        """Per-run polarization results with the auxiliary data of each run joined on."""
+        overview = self.runPolarization
+        if overview is None:
+            return None
+        aux = self.auxByRun()
+        if aux is None or "run" not in overview:
+            return overview
+        return overview.join(aux, on="run")
 
     def runPolarizationIsCurrent(self):
         return self.runPolarization is not None and self.runPolarizationInputs == self._polarizationSignature()
@@ -794,6 +1129,7 @@ class AnalysisSession:
             "selection": selection,
             "steps": [s["name"] for s in self.state["steps"] if s.get("enabled")],
             "polarization": self.polarization,
+            "polarizationByBasis": self.polarizationByBasis or None,
         }
 
     def save(self, folder, processed=True):
@@ -805,13 +1141,22 @@ class AnalysisSession:
             self.results.to_csv(folder / "peaks.csv", index=False)
         if self.energyCalib is not None or self.transmissionCalib is not None:
             saveCalibration(folder / "calibration.json", energyParam=self.energyCalib,
-                            transmissionParam=self.transmissionCalib, meta=self.calibrationMeta)
+                            transmissionParam=self.transmissionCalib, meta=self.calibrationMeta,
+                            transmissionByBasis=self.transmissionByBasis)
         if self.polarization is not None:
-            rows = [{"parameter": k, "value": v, "error": self.polarization["errors"].get(k)}
-                    for k, v in self.polarization["params"].items()]
+            fits = self.polarizationByBasis or {self.polarization["settings"].get("intMethod", "height"):
+                                                self.polarization}
+            rows = [{"intMethod": basis, "parameter": k, "value": v, "error": fit["errors"].get(k)}
+                    for basis, fit in fits.items() for k, v in fit["params"].items()]
             pd.DataFrame(rows).to_csv(folder / "polarization.csv", index=False)
+            points = [pd.DataFrame(fit["points"]).assign(intMethod=basis)
+                      for basis, fit in fits.items() if fit.get("points")]
+            if points:
+                pd.concat(points, ignore_index=True).to_csv(folder / "polarization_points.csv", index=False)
         if self.runPolarization is not None:
             self.runPolarization.to_csv(folder / "polarization_per_run.csv", index=False)
+        if self.auxData is not None:
+            self.auxData.to_csv(folder / "aux_data.csv", index=False)
         if processed and self.processed is not None:
             self.saveProcessed(folder / "processed.h5")
         with open(folder / "session.json", "w", encoding="utf-8") as f:
@@ -856,7 +1201,9 @@ class AnalysisSession:
             session.processed = cls.loadProcessed(folder / "processed.h5")
         if (folder / "session.json").exists():
             with open(folder / "session.json", encoding="utf-8") as f:
-                session.polarization = json.load(f).get("polarization")
+                manifest = json.load(f)
+            session.polarization = manifest.get("polarization")
+            session.polarizationByBasis = manifest.get("polarizationByBasis") or {}
         # The saved products were made from the saved settings: an update can reuse them after reloading the files
         if session.processed is not None:
             session.productSig["processed"] = session._processedSignature()
@@ -868,4 +1215,9 @@ class AnalysisSession:
         if (folder / "polarization_per_run.csv").exists():
             session.runPolarization = pd.read_csv(folder / "polarization_per_run.csv")
             session.runPolarizationInputs = session._polarizationSignature()
+        if (folder / "aux_data.csv").exists():
+            # The copy in the session folder wins over the original file (which may have changed since)
+            fileName = session.state["auxData"].get("file")
+            session.loadAuxData(pd.read_csv(folder / "aux_data.csv"), session.state["auxData"].get("runColumn"))
+            session.state["auxData"]["file"] = fileName
         return session

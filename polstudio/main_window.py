@@ -8,7 +8,8 @@ from PyQt6.QtWidgets import (QApplication, QDockWidget, QFileDialog, QMainWindow
 
 from . import RESULTS_DIR, __version__
 from .export import defaultSessionFolder, exportSession
-from .session import LEVEL_LOADED, LEVEL_POLARIZATION, LEVEL_PROCESSED, LEVEL_RESULTS, AnalysisSession
+from .session import (AUX_FILE_FILTER, LEVEL_LOADED, LEVEL_POLARIZATION, LEVEL_PROCESSED, LEVEL_RESULTS,
+                      AnalysisSession)
 from .widgets.calibration_tab import CalibrationTab
 from .widgets.data_panel import DataPanel
 from .widgets.inspect_tab import InspectTab
@@ -120,6 +121,7 @@ class MainWindow(QMainWindow):
         self.polarizationTab.fitRunsRequested.connect(self.fitRuns)
         self.polarizationTab.chooseTableRequested.connect(self.chooseResultsTable)
         self.polarizationTab.appendRequested.connect(lambda: self.appendToResultsTable(auto=False))
+        self.polarizationTab.loadAuxRequested.connect(self.loadAuxDataDialog)
 
     # ------------------------------------------------------------------ helpers
     def appendLog(self, text):
@@ -350,17 +352,33 @@ class MainWindow(QMainWindow):
                      "Fitting the polarization of every run")
 
     def fitPolarization(self, params):
-        # Runs in the GUI thread: the fit is fast and draws into the embedded matplotlib figure
+        # Runs in the GUI thread: the fit is fast and the tab draws it into the embedded matplotlib figure
         try:
-            ax = self.polarizationTab.resetPolAxis()
-            result = self.session.fitPolarization(params, ax=ax)
+            result = self.session.fitPolarization(params)
         except Exception as e:
-            self.polarizationTab.canvas.draw_idle()
             return self.error(f"Polarization fit failed: {type(e).__name__}: {e}")
-        print(f"Polarization: {result['params']} ± {result['errors']}")
+        for basis, fit in (self.session.polarizationByBasis or {"": result}).items():
+            print(f"Polarization{f' ({basis})' if basis else ''}: {fit['params']} ± {fit['errors']}")
+            for warning in fit.get("warnings") or []:
+                print(f"Warning: {warning}")
         self.polarizationTab.showFit(result)
         if self.session.state["resultsTable"].get("auto"):
             self.appendToResultsTable(auto=True)
+
+    def loadAuxDataDialog(self):
+        current = self.session.state["auxData"].get("file")
+        start = (str(Path(current).parent) if current else self.session.state.get("dataFolder")) or str(RESULTS_DIR)
+        path, _ = QFileDialog.getOpenFileName(self, "Auxiliary run data", start, AUX_FILE_FILTER)
+        if not path:
+            return
+        try:
+            warnings = self.session.loadAuxData(path)
+        except Exception as e:
+            return self.error(f"Could not read {path}: {type(e).__name__}: {e}")
+        print(f"Auxiliary run data: {path} (run column '{self.session.state['auxData']['runColumn']}')")
+        for warning in warnings:
+            print(f"Warning: {warning}")
+        self.polarizationTab.onAuxDataChanged(warnings)
 
     def chooseResultsTable(self):
         current = self.session.state["resultsTable"].get("file") or str(RESULTS_DIR / "polarization_results.csv")
@@ -389,14 +407,17 @@ class MainWindow(QMainWindow):
         if auto and s.lastTableInputs == s.polarizationInputs:
             return None
         try:
-            row = ResultsTable(s.state["resultsTable"]["file"]).append(s)
+            rows = ResultsTable(s.state["resultsTable"]["file"]).append(s)
         except Exception as e:
             return self.error(f"Could not append to the results table: {type(e).__name__}: {e}")
         s.lastTableInputs = s.polarizationInputs
+        row = rows[0]
         message = f"appended run {row['runs']}: P_lin = {row['Plin']:.3f}, φ = {row['phi']:.1f}°"
+        if len(rows) > 1:
+            message += f" (+ {len(rows) - 1} more signal bases)"
         print(f"Results table: {message}")
         self.polarizationTab.showTable(message)
-        return row
+        return rows
 
     # ------------------------------------------------------------------ sessions / config
     def _views(self):
@@ -481,8 +502,11 @@ class MainWindow(QMainWindow):
         self.onCalibrationChanged()
         if session.polarization:
             p = session.polarization
-            self.polarizationTab.resultLabel.setText(
-                "\n".join(f"{k} = {v:.4g} ± {p['errors'].get(k, np.nan):.2g}" for k, v in p["params"].items()))
+            if p.get("points"):
+                self.polarizationTab.showFit(p)
+            else:
+                self.polarizationTab.resultLabel.setText(
+                    "\n".join(f"{k} = {v:.4g} ± {p['errors'].get(k, np.nan):.2g}" for k, v in p["params"].items()))
         folder = session.state.get("dataFolder")
         if folder and Path(folder).exists():
             self.openFolder(folder)

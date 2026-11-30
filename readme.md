@@ -25,10 +25,10 @@ saved session, `--config <config.yaml>` uses another pipeline config (default `T
 | 1. Choose files | **Data** dock → *Open data folder…* (*All* / *None* tick every run or channel) | `FlashH5Loader.scan` lists every run (from `run<N>` in the file name) with its files, train count, trainId range, wavelength and start time. Tick runs/files, optionally restrict the trains (positional start/stop/step per file) and the ADC channels, then *Load selection*. **Process selected runs separately** runs the preprocessing on every run on its own, as if it were loaded alone (stacking and normalisation never mix runs, each run keeps its photon energy, e.g. for an energy calibration); the runs then appear one after another under the pulse index of the other tabs, labelled with their run. Off, all selected runs are treated as one run. |
 | 2. Inspect & split pulses | **Inspect** | Step through trains. The raw 16000-sample train trace is shown with the pulse windows shaded; below, all windows of that train are overlaid (aligned peaks = correct period) and the GMD energy per pulse. Pulse starts are `round(offset + k · period)` with a float period. Only the window (default: the full period, capped at `floor(period)` so windows never overlap) is kept; the rest of each period is discarded, which saves memory in proportion. *Apply split* re-cuts all loaded trains. The **Baseline** box sets the region (samples within the pulse window) whose mean the loader subtracts from every trace; the overlay previews it live (grey band, draggable), *Apply baseline* reloads with it. |
 | 3. Preprocess | **Preprocess** | Enable, order (drag), duplicate (e.g. smooth twice with different windows) and parametrise the `PeakFinder` steps: GMD/height filters, periodic-noise and FFT filters, tShift, stacking, smoothing, normalisation. *Preview* runs the chain on N trains starting at the train selected in Inspect (raw in grey, processed in blue). *Apply to all* processes the full selection. |
-| 4. Peaks | **Peaks** | `PeakFinder.process` parameters (ROI and noise region can be dragged on the plots). Traces with peak, FWHM and baseline markers, x axis in samples / ns / eV, the full results table and a position histogram. |
+| 4. Peaks | **Peaks** | `PeakFinder.process` parameters (ROI and noise region can be dragged on the plots). Optional `fitGaussians`: a Gaussian per peak (`PeakFinder.fitGaussians`) on the peak's own baseline-corrected trace. Traces with peak, FWHM, baseline and Gaussian markers, x axis in samples / ns / eV, the full results table and a position histogram. |
 | 4b. Heatmap | **Heatmap** | Processed traces of one pulse (or the mean of all pulses) as a polar heatmap (angle = detector angle, radius = sample; interpolated between detectors or one wedge per detector) or a Cartesian one (sample vs detector number or angle). Sample range, interpolation, peak overlay, colormap and a colour bar with draggable levels, as in PolScope; *scale by transmission* multiplies every detector by its transmission coefficient (the calibration set closest to the trace's electron energy). The same panel is shown on the Polarization tab. |
-| 5. Calibration | **Calibration** | Photon energy per run (from the wavelength channel, with overrides), energy calibration (needs ≥ 3 photon energies) and transmission coefficients via `Calibrate`. *Load / Save calibration* reads/writes JSON (default folder `results/calibrations/`). A loaded calibration is checked against the current pulse-split and shift settings. |
-| 6. Polarization | **Polarization** | `Fitter.pol` with optional transmission correction next to the heatmap (same view and settings as the Heatmap tab). *Fit every run* fits each run's peak results on its own and shows P_lin and φ per run (table and plot vs run or photon energy; saved as `polarization_per_run.csv`). |
+| 5. Calibration | **Calibration** | Photon energy per run (from the wavelength channel, with overrides), energy calibration (needs ≥ 3 photon energies) and transmission coefficients via `Calibrate`, from the chosen signal basis (`intMethod`: peak height, trace area (FWHM), Gaussian height or Gaussian area; stored in the calibration). *allBases* also computes the coefficients from every other basis, plots them relative to their median for comparison and keeps them in the calibration JSON, so the polarization can be fitted with each basis against its own coefficients. *Load / Save calibration* reads/writes JSON (default folder `results/calibrations/`). A loaded calibration is checked against the current pulse-split and shift settings. |
+| 6. Polarization | **Polarization** | `Fitter.pol` on the chosen signal basis (same four choices; warns when the transmission calibration was made from another one); *allBases* fits all four at once and draws them together (one colour / marker / line style each, per-detector mean ±1σ divided by the fitted scale). Every signal carries a 1σ error, chosen with *errorSource*: the *spread between stacks* (default; standard deviation of the signal over the train stacks of the same run / detector / pulse – it holds every shot-to-shot fluctuation such as pulse energy and electron counting statistics, and needs several stacks, so set a trainStackSize; with a single stack the fit falls back to the noise floor and says so) or the *noise floor* (standard deviation of each trace's noise region, σ·√N for the FWHM area and propagated through the Gaussian fit – electronics noise only, a lower limit). *weightByError* weights the fit with them, the *Fit points* table lists them and χ²/dof shows whether they explain the scatter. with optional transmission correction next to the heatmap (same view and settings as the Heatmap tab). *Fit every run* fits each run's peak results on its own and shows P_lin and φ per run (table and plot; saved as `polarization_per_run.csv`). *Load aux data…* adds a table of your own per-run values (see [Auxiliary run data](#auxiliary-run-data)); the plot's x axis, colour and marker can then follow any column. |
 | 7. Save | *File → Save session…* (Ctrl+S) or *Quick save* | Writes a session folder (below). *File → Open session…* restores settings, peaks, calibration and processed traces; *Load selection* reloads the raw data. |
 
 ## P04 .nxs files
@@ -67,6 +67,29 @@ Polarization = peak results and the polarization fit. Only what changed is recom
 - the polarization fit is redone on the Polarization tab when its inputs changed, otherwise marked outdated.
 
 Calibrations are never recomputed by *Update*. *Load selection* still starts from scratch.
+
+## Auxiliary run data
+
+On the **Polarization** tab, *Per-run overview → Load aux data…* reads a table with one row per run (CSV / TSV /
+whitespace text with the delimiter detected, `#` comments allowed, or Excel with `openpyxl` installed), e.g.
+
+```
+run;temperature;polarizer;sample
+52190;20.5;0;A
+52192;21.0;45;B
+```
+
+The run column is found by name (`run`, `daq_run`, `run number`, …, else the first column) and can be changed with
+*run column*; its values may be numbers or text such as `run52190` (the last number counts). All other columns are
+joined to the per-run fits (a column named like a fit column gets the suffix ` (aux)`) and shown in the overview
+table. *x axis* takes any numeric column, *colour by* and *marker by* any column of the fits or the aux data:
+
+- text columns and numeric ones with ≤ 8 distinct values get one colour / marker per value (legend right of the plot);
+- numeric columns with more values get a viridis colour scale (colour bar) or 5 equal-width marker bins;
+- runs without a value are grey / ×; hovering a point lists every value of its run.
+
+The aux data can be loaded before or after *Fit every run*. It is not part of the analysis settings (not in the
+results-table config hash); the session folder keeps a copy (`aux_data.csv`) and the choices of the plot.
 
 ## Polarization results table
 
@@ -107,6 +130,7 @@ seconds) and reused. On a full run of the example data (14 detectors, 7 workers)
 | `peaks.csv` | `PeakFinder.results` plus `Angles`, `daq_run` and `Photon Energy`. |
 | `calibration.json` | Energy and transmission tables with metadata (runs, binding energy, loader settings). |
 | `polarization.csv` | Fit parameters and errors. |
+| `aux_data.csv` | Auxiliary run data as loaded (only when loaded). |
 | `processed.h5` | Preprocessed traces (`data[detector, pulse, sample]`, `trainId`, `pulseId`, `detector`, `sample`). |
 | `plots/` | Matplotlib figures from the pipeline (PNG + PDF) and PNG snapshots of the GUI views. |
 
