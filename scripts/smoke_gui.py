@@ -16,6 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 import matplotlib  # noqa: E402
+import numpy as np  # noqa: E402
 
 matplotlib.use("Agg")
 import pyqtgraph as pg  # noqa: E402
@@ -48,6 +49,10 @@ def shot(window, app, outDir, name, tab=None):
 def main(dataDir, outDir):
     outDir = Path(outDir)
     outDir.mkdir(parents=True, exist_ok=True)
+    # own settings file: the test never changes the user's settings
+    os.environ["POLSTUDIO_SETTINGS"] = str(outDir / "settings.ini")
+    if (outDir / "settings.ini").exists():
+        (outDir / "settings.ini").unlink()
     app = QApplication(sys.argv[:1])
     pg.setConfigOptions(background="w", foreground="k")
     window = MainWindow(AnalysisSession())
@@ -121,13 +126,119 @@ def main(dataDir, outDir):
     window.polarizationTab.onAuxDataChanged(window.session.loadAuxData(auxFile))
     assert window.session.state["auxData"]["runColumn"] == "Run"
     assert "temperature" in window.session.runOverviewTable(), "aux data not joined"
+    # the per-run table is on the Results table tab, the overview panel holds only the plots
+    from PyQt6.QtWidgets import QTableView
+    tab = window.polarizationTab
+    assert not tab.overviewDock.widget().findChildren(QTableView), "table still in the overview panel"
+    resultsDock = next(d for d in tab.bottomWindow.tabifiedDockWidgets(tab.overviewDock)
+                       if d.windowTitle() == "Results table")
+    assert any(v.model() is tab.overviewModel for v in resultsDock.widget().findChildren(QTableView))
+    assert tab.overviewModel.rowCount() == len(window.session.runPolarization)
+    assert "temperature" in [tab.overviewModel.headerData(i, Qt.Orientation.Horizontal)
+                             for i in range(tab.overviewModel.columnCount())], "aux columns not in the per-run table"
     tab = window.polarizationTab
     tab.overviewColorCombo.setCurrentIndex(tab.overviewColorCombo.findData("temperature"))
     tab.overviewMarkerCombo.setCurrentIndex(tab.overviewMarkerCombo.findData("setting"))
-    assert window.session.state["runOverview"] == {"x": "run", "color": "temperature", "marker": "setting"}
+    overview = window.session.state["runOverview"]
+    assert [p["y"] for p in overview["plots"]] == ["Plin", "phi"], "default overview plots"
+    assert (overview["color"], overview["marker"]) == ("temperature", "setting")
+    # Rebuild the overview: add a plot (temperature vs φ), remove the φ plot
+    tab.addPlotButton.click()
+    assert len(tab.overviewPlots) == 3, "plot not added"
+    added = tab.overviewPlots[-1]
+    added.combos["y"].setCurrentIndex(added.combos["y"].findData("temperature"))
+    added.combos["x"].setCurrentIndex(added.combos["x"].findData("phi"))
+    assert overview["plots"][2] == {"x": "phi", "y": "temperature"}, overview["plots"]
+    assert any(isinstance(i, pg.ScatterPlotItem) for i in added.plot.items), "added plot is empty"
+    tab.overviewPlots[1].removeButton.click()
+    assert [p["y"] for p in overview["plots"]] == ["Plin", "temperature"] and len(tab.overviewPlots) == 2
+    # Hover a point: polar plot and heatmap show its run; click: select / unselect runs
+    window.tabs.setCurrentWidget(tab)
+    # ... with the overview lifted out into its own window
+    tab.overviewDock.setFloating(True)
+    app.processEvents()
+    assert tab.overviewDock.isFloating() and tab.overviewDock.isVisible(), "overview not lifted out"
+    heatmapRuns =window.session.traceRuns(window.session.processed)
+    assert heatmapRuns is not None and set(runs) <= set(heatmapRuns[np.isfinite(heatmapRuns)].astype(int)), \
+        "processed traces cannot be matched to the fitted runs"
+    heatmapHasRuns = True
+    scatter = next(i for i in tab.overviewPlots[0].plot.items if isinstance(i, pg.ScatterPlotItem))
+    spotOf = {}
+    for spot in scatter.points():
+        spotOf.setdefault(tab._runsOfPoints([spot])[0], spot)
+    tab._pointsHovered(scatter, [spotOf[runs[0]]])
+    assert tab.shownRuns() == [runs[0]] and tab.polAx.get_title().startswith(f"Run {runs[0]}"), tab.polAx.get_title()
+    if heatmapHasRuns:
+        assert window.heatmapTab._runs == [runs[0]] and f"run {runs[0]}" in window.heatmapTab.infoLabel.text()
+    tab._pointsHovered(scatter, [])
+    assert tab.shownRuns() == [] and tab.polAx.get_title().startswith("Detector mean"), "hover not cleared"
+    heatmap = window.heatmapTab
+    assert heatmap.navigator.isVisibleTo(heatmap) and not heatmap.runNavigator.isVisibleTo(heatmap)
+    for run in runs:
+        scatter = next(i for i in tab.overviewPlots[0].plot.items if isinstance(i, pg.ScatterPlotItem))
+        spot = next(s for s in scatter.points() if tab._runsOfPoints([s]) == [run])
+        tab._pointsClicked(scatter, [spot])
+        for _ in range(3):
+            app.processEvents()
+    assert tab.selectedRuns() == runs and tab.shownRuns() == runs, tab.selectedRuns()
+    expectedTitle = "Runs" if len(runs) > 1 else f"Run {runs[0]}"
+    assert tab.polAx.get_title().startswith(expectedTitle), tab.polAx.get_title()
+    if heatmapHasRuns:
+        assert window.heatmapTab._runs == runs
+        # the heatmap shows the selected runs one at a time, stepped with its run selector
+        assert heatmap.runNavigator.isVisibleTo(heatmap) and not heatmap.navigator.isVisibleTo(heatmap)
+        images = []
+        for k, run in enumerate(runs):
+            heatmap.runNavigator.setPosition(k)
+            info = heatmap.infoLabel.text()
+            assert heatmap.currentRun() == run, (heatmap.currentRun(), run)
+            assert f"<b>run {run}</b>" in info and f"mean of {int((heatmapRuns == run).sum())} pulses" in info, info
+            images.append(np.array(heatmap.polar.image.image, copy=True))
+        if len(runs) > 1:
+            assert not np.array_equal(images[0], images[1]), "the runs show the same heatmap"
+        heatmap.runNavigator.setPosition(0)
+        window.tabs.setCurrentWidget(window.heatmapHost)
+        assert window.heatmapTab._runs == [], "Heatmap tab should show its own trace"
+        assert tab.overviewDock.isVisible(), "lifted-out overview hidden on another tab"
+        window.tabs.setCurrentWidget(tab)
+        assert window.heatmapTab._runs == runs
+    tab.overviewDock.setFloating(False)
+    app.processEvents()
+    assert not tab.overviewDock.isFloating() and len(tab.bottomWindow.tabifiedDockWidgets(tab.overviewDock)) == 2, \
+        "overview not docked back next to Fit points / Results table"
+    app.processEvents()
+    assert not tab.overviewDock.visibleRegion().isEmpty(), "docked-back overview is not the tab in front"
+    shot(window, app, outDir, "5b_selected_runs", tab)
+    if len(runs) > 1:
+        scatter = next(i for i in tab.overviewPlots[0].plot.items if isinstance(i, pg.ScatterPlotItem))
+        tab._pointsClicked(scatter, [next(s for s in scatter.points() if tab._runsOfPoints([s]) == [runs[0]])])
+        for _ in range(3):
+            app.processEvents()
+        assert tab.selectedRuns() == runs[1:], "run not unselected"
     window.heatmapTab.transmissionCheck.setChecked(True)
     shot(window, app, outDir, "5_polarization", window.polarizationTab)
     assert window.heatmapTab.parent() is window.polarizationTab.heatmapHost, "heatmap not shown on Polarization"
+
+    # Settings window: the default colour scale (viridis) changes the heatmap and the overview's colour scale
+    from polstudio.preferences import preferences
+    from polstudio.widgets.polarization_tab import colorMapping
+    from polstudio.widgets.settings_dialog import SettingsDialog
+    import pandas as pd
+    heatmap = window.heatmapTab
+    assert preferences().get("colormap") == "viridis" and heatmap.cmapCombo.currentText() == "viridis"
+    dialog = SettingsDialog(window)
+    dialog.colormapCombo.setCurrentText("magma")
+    dialog.grab().save(str(outDir / "7_settings.png"))
+    dialog.accept()
+    app.processEvents()
+    assert heatmap.cmapCombo.currentText() == "magma", "heatmap did not take the default colour scale"
+    assert heatmap.currentView().colorBar.colorMap().name == "magma", "heatmap colour bar not redrawn"
+    assert colorMapping(pd.Series(np.arange(20.0)), "x")[2][0].name == "magma", "overview colour scale"
+    assert "magma" in Path(preferences().path()).read_text(), "setting not stored"
+    dialog = SettingsDialog(window)
+    dialog.restoreDefaults()
+    dialog.accept()
+    assert preferences().get("colormap") == "viridis" and heatmap.cmapCombo.currentText() == "viridis"
 
     sessionDir = outDir / "session"
     window._save(str(sessionDir))
@@ -139,6 +250,13 @@ def main(dataDir, outDir):
     assert window.session.results is not None and len(window.session.results)
     assert window.session.auxData is not None, "aux data not restored"
     assert window.session.state["runOverview"]["color"] == "temperature", "overview choices not restored"
+    assert [(w.column("x"), w.column("y")) for w in window.polarizationTab.overviewPlots] == \
+        [("run", "Plin"), ("phi", "temperature")], "overview plots not restored"
+    reopened = window.polarizationTab
+    assert reopened.selectedRuns() == (runs[1:] or runs), "run selection not restored"
+    # per-run fits of a reopened session are redone from the peak results for the polar plot
+    assert reopened.polAx.get_title().startswith(f"Run {reopened.selectedRuns()[0]}: detector mean"), \
+        reopened.polAx.get_title()
     shot(window, app, outDir, "6_reopened", window.peaksTab)
     print("GUI SMOKE TEST PASSED")
     window.close()
