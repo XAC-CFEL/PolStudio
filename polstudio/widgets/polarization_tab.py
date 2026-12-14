@@ -1,17 +1,17 @@
 """
-Polarization fit (Fitter.pol, embedded matplotlib canvas), the shared polar heatmap (the Heatmap tab's panel,
-moved here while this tab is shown), a per-run overview (every run fitted on its own) and the results table.
+Polarization fit (Fitter.pol) drawn in a polar plot, the processed traces of the detectors clicked there, a per-run
+overview (every run fitted on its own) and the results table.
 """
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 import pyqtgraph as pg
-from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg, NavigationToolbar2QT
-from matplotlib.figure import Figure
-from PyQt6.QtCore import Qt, QTimer, pyqtSignal
+from PyQt6.QtCore import QPoint, QRectF, Qt, QTimer, pyqtSignal
+from PyQt6.QtGui import QAction
 from matplotlib import colormaps
-from PyQt6.QtWidgets import (QCheckBox, QComboBox, QDockWidget, QFormLayout, QGroupBox, QHBoxLayout, QLabel,
+from PyQt6.QtWidgets import (QCheckBox, QComboBox, QDockWidget, QFileDialog, QFormLayout, QGridLayout, QGroupBox,
+                             QHBoxLayout, QLabel, QMessageBox,
                              QMainWindow, QPushButton, QSizePolicy, QSplitter, QTabWidget, QToolButton, QVBoxLayout,
                              QWidget)
 
@@ -19,9 +19,11 @@ from ToFPipeline import polarization_model
 
 from ..preferences import defaultColormap
 from ..session import ERROR_SOURCES, SIGNAL_BASES
-from .heatmap_tab import PanelHost
+from .navigator import traceTable
 from .pandas_model import PandasModel, makeTableView
 from .params import ParamForm
+from .peaks_tab import drawPeak
+from .polar_plot import PolarPlot, TracePlot
 from .plot_grid import TOL, basisStyle
 
 TABLE_VIEW_COLUMNS = ["timestamp", "runs", "intMethod", "Plin", "Plin error", "phi", "phi error", "photon energy", "nDetectors",
@@ -34,7 +36,7 @@ POL_TOOLTIPS = {
     "setPhi": "Fix the polarization angle in degrees (empty = fit)",
     "fitBeta": "Also fit β₂",
     "intMethod": "Signal of a peak used as intensity. Use the one the transmission calibration was made from; "
-                 "the Gaussian ones need fitGaussians in the Peaks tab.",
+                 "the Gaussian / EMG ones need fitGaussians / fitEMG in the Peaks tab.",
     "useTransmission": "Correct intensities with the transmission calibration",
     "Ebind": "Binding energy used to match the transmission calibration",
     "allBases": "Also fit with every other signal basis the results hold (each with its own transmission set when "
@@ -42,8 +44,8 @@ POL_TOOLTIPS = {
     "errorSource": "1-sigma error of each signal (error bars, weighting, χ²/dof). Spread between stacks: standard "
                    "deviation of the signal over the train stacks of the same run / detector / pulse – holds every "
                    "shot-to-shot fluctuation (pulse energy, electron counting statistics), needs several stacks "
-                   "(trainStackSize). Noise floor: electronics noise of the baseline only (std of the noise region, "
-                   "propagated to the area and through the Gaussian fit) – a lower limit.",
+                   "(trainStackSize). Noise floor: electronics noise of the baseline only (max − min of the noise "
+                   "region of each trace, ×√N for the FWHM area and propagated through the Gaussian / EMG fits).",
     "weightByError": "Weight the fit with the errors from errorSource and take the parameter errors from them "
                      "(absolute sigma) instead of from the scatter of the points",
 }
@@ -56,6 +58,8 @@ OVERVIEW_LABELS = {"run": "run", "photon energy": "photon energy (eV)", "intMeth
 OVERVIEW_PLOTTED = {"Plin", "Plin error", "phi", "phi error", "error"}
 # Fit columns offered on the axes even before the first fit, when the (empty) table has no dtypes yet
 OVERVIEW_NUMERIC = ("Plin", "phi", "run", "photon energy")
+# What the error bars of the polar plot show
+BAR_LABEL = "bars: error of one trace"
 NONE_CHOICE = ""
 # Point colour of each plot (by position) while no 'colour by' column is chosen
 PLOT_COLORS = [TOL[c] for c in ("blue", "red", "green", "purple", "cyan", "yellow")]
@@ -67,7 +71,9 @@ SYMBOLS = ["o", "s", "t1", "d", "t", "p", "h", "star", "+", "x", "t2", "t3"]
 CATEGORY_COLORS = [TOL[c] for c in ("blue", "red", "green", "yellow", "cyan", "purple", "black")]
 MISSING_COLOR = TOL["grey"]
 MISSING_SYMBOL = "x"
-RUN_MARKERS = ["o", "s", "^", "D", "v", "p", "h", "*"]   # matplotlib markers of the runs in the polar plot
+RUN_SYMBOLS = ["o", "s", "t1", "d", "t", "p", "h", "star"]   # markers of the runs in the polar plot
+POLAR_HINT = ("Hover a detector: its traces · click: keep them · Ctrl+click: add / remove · wheel: zoom · "
+              "drag: pan · double-click: reset")
 NEUTRAL_COLOR = "#666666"   # legend samples of the marker mapping
 
 
@@ -115,17 +121,19 @@ def _categories(values, bins=None):
 
 def colorMapping(values, column):
     """
-    Colour of every row from one column: (colours, legend [(label, colour)], colour scale (cmap, lo, hi) or None).
-    A column with a single value gives (None, [], None): keep the default colours.
+    Colour of every row from one column: (colours, legend [(label, colour)], colour scale (cmap, lo, hi) or None,
+    legend label of every row or None). A column with a single value gives (None, [], None, None): keep the default
+    colours.
     """
     values = pd.Series(values).reset_index(drop=True)
     if column == "intMethod":
         labels = [None if pd.isna(v) else str(v) for v in values]
         order = [b for b in dict.fromkeys(labels) if b is not None]
         if len(order) < 2:
-            return None, [], None
+            return None, [], None, None
         colors = [basisStyle(b)[0] if b is not None else MISSING_COLOR for b in labels]
-        return colors, [(SIGNAL_BASES.get(b, b), basisStyle(b)[0]) for b in order], None
+        return (colors, [(SIGNAL_BASES.get(b, b), basisStyle(b)[0]) for b in order], None,
+                [SIGNAL_BASES.get(b, b) if b is not None else "n/a" for b in labels])
     categories = _categories(values)
     if categories is None:     # many numeric values: colour scale
         x = values.astype(float).to_numpy()
@@ -133,35 +141,39 @@ def colorMapping(values, column):
         cmap = pg.colormap.get(defaultColormap())
         mapped = cmap.map(np.clip((x - lo) / (hi - lo), 0, 1), mode="qcolor")
         colors = [c.name() if np.isfinite(v) else MISSING_COLOR for c, v in zip(mapped, x)]
-        return colors, [], (cmap, float(lo), float(hi))
+        return colors, [], (cmap, float(lo), float(hi)), None
     labels, order = categories
     if len(order) < 2 and all(l is not None for l in labels):
-        return None, [], None
+        return None, [], None, None
     palette = dict(zip(order, _categoryColors(len(order))))
     legend = [(label, palette[label]) for label in order]
     if any(l is None for l in labels):
         legend.append(("n/a", MISSING_COLOR))
-    return [palette.get(l, MISSING_COLOR) for l in labels], legend, None
+    return [palette.get(l, MISSING_COLOR) for l in labels], legend, None, [l or "n/a" for l in labels]
 
 
 def markerMapping(values, column):
-    """Marker of every row from one column: (symbols, legend [(label, symbol)]); a single value gives (None, [])."""
+    """
+    Marker of every row from one column: (symbols, legend [(label, symbol)], legend label of every row); a single
+    value gives (None, [], None).
+    """
     values = pd.Series(values).reset_index(drop=True)
     if column == "intMethod":
         labels = [None if pd.isna(v) else str(v) for v in values]
         order = [b for b in dict.fromkeys(labels) if b is not None]
         if len(order) < 2:
-            return None, []
+            return None, [], None
         symbols = [basisStyle(b)[2] if b is not None else MISSING_SYMBOL for b in labels]
-        return symbols, [(SIGNAL_BASES.get(b, b), basisStyle(b)[2]) for b in order]
+        return (symbols, [(SIGNAL_BASES.get(b, b), basisStyle(b)[2]) for b in order],
+                [SIGNAL_BASES.get(b, b) if b is not None else "n/a" for b in labels])
     labels, order = _categories(values, bins=MARKER_BINS)
     if len(order) < 2 and all(l is not None for l in labels):
-        return None, []
+        return None, [], None
     shapes = {label: SYMBOLS[i % len(SYMBOLS)] for i, label in enumerate(order)}
     legend = [(label, shapes[label]) for label in order]
     if any(l is None for l in labels):
         legend.append(("n/a", MISSING_SYMBOL))
-    return [shapes.get(l, MISSING_SYMBOL) for l in labels], legend
+    return [shapes.get(l, MISSING_SYMBOL) for l in labels], legend, [l or "n/a" for l in labels]
 
 
 def _titled(title, widget):
@@ -177,10 +189,18 @@ def _titled(title, widget):
     return box
 
 
+def _addOverviewExportAction(view, slot):
+    """Add 'Export all overview plots…' to the right-click menu of a pyqtgraph view, below its 'Export...'."""
+    action = QAction("Export all overview plots…", view.scene())
+    action.triggered.connect(lambda: slot())
+    view.scene().contextMenu.append(action)
+
+
 class OverviewPlot(QWidget):
     """One plot of the per-run overview: a numeric column of the fit / aux table against another."""
     choiceChanged = pyqtSignal(str)       # "x" or "y"
     removeRequested = pyqtSignal(object)
+    exportRequested = pyqtSignal()        # export all overview plots with their legend
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -213,6 +233,8 @@ class OverviewPlot(QWidget):
             # plain values: no automatic "(×0.001)" rescaling of P_lin, photon energy, …
             self.plot.getAxis(side).enableAutoSIPrefix(False)
         layout.addWidget(self.plotWidget, stretch=1)
+        # pyqtgraph's "Export..." sees only this plot's scene: offer the whole overview next to it
+        _addOverviewExportAction(self.plotWidget, self.exportRequested.emit)
 
     def setChoices(self, columns, x, y):
         """Offer ``columns`` on both axes and show x / y (or run / P_lin while that column is not in the table)."""
@@ -244,6 +266,11 @@ class PolarizationTab(QWidget):
         self._hoverRun = None        # run under the mouse in the overview
         self._shownRuns = None       # runs the polar plot shows now ([]: the overall fit; None: not drawn yet)
         self._overviewTable = None   # rows of the drawn overview points (spot data = row index)
+        self._hiddenLegend = set()   # overview legend entries clicked off: their points are not drawn
+        self._traceDetectors = set()  # detectors clicked in the polar plot: their traces are drawn (empty: all)
+        self._hoverDetector = None   # detector under the mouse in the polar plot: its traces are drawn meanwhile
+        self._navigatorKey = None    # (id of the processed data, shown runs) the pulse navigator was filled for
+        self._navigatorPulses = np.array([], dtype=int)   # pulse index of every navigator row
         layout = QHBoxLayout(self)
         splitter = QSplitter(Qt.Orientation.Horizontal)
         layout.addWidget(splitter)
@@ -252,9 +279,27 @@ class PolarizationTab(QWidget):
         sideLayout = QVBoxLayout(side)
         box = QGroupBox("Fitter.pol")
         boxLayout = QVBoxLayout(box)
-        self.form = ParamForm(dict(self.session.state["polarization"]), tooltips=POL_TOOLTIPS,
+        self.form = ParamForm(self._formParams(), tooltips=POL_TOOLTIPS,
                               choices={"intMethod": SIGNAL_BASES, "errorSource": ERROR_SOURCES})
         boxLayout.addWidget(self.form)
+        self.detectorBox = QGroupBox("Detectors in the fit")
+        self.detectorBox.setToolTip("Untick a detector to leave it out of the next fit (overall and per run) without "
+                                    "reprocessing. Unticking an ADC channel in the Data dock unticks it here too.")
+        detectorLayout = QVBoxLayout(self.detectorBox)
+        self.detectorGrid = QGridLayout()
+        detectorLayout.addLayout(self.detectorGrid)
+        self.detectorHint = QLabel("Find peaks first")
+        detectorLayout.addWidget(self.detectorHint)
+        detectorButtons = QHBoxLayout()
+        for text, on in (("All", True), ("None", False)):
+            button = QPushButton(text)
+            button.setToolTip(f"{'Include' if on else 'Exclude'} all detectors")
+            button.clicked.connect(lambda _, on=on: self._checkAllDetectors(on))
+            detectorButtons.addWidget(button)
+        detectorButtons.addStretch(1)
+        detectorLayout.addLayout(detectorButtons)
+        self.detectorBoxes = {}
+        boxLayout.addWidget(self.detectorBox)
         self.fitButton = QPushButton("Fit polarization")
         self.fitButton.setToolTip("Fit all peak results together")
         self.fitButton.clicked.connect(lambda: self.fitRequested.emit(self.params()))
@@ -336,16 +381,22 @@ class PolarizationTab(QWidget):
         plots = QWidget()
         plotsLayout = QVBoxLayout(plots)
         plotsLayout.setContentsMargins(0, 0, 0, 0)
-        self.figure = Figure(figsize=(5, 5), layout="constrained")
-        self.canvas = FigureCanvasQTAgg(self.figure)
-        plotsLayout.addWidget(NavigationToolbar2QT(self.canvas, self))
-        plotsLayout.addWidget(self.canvas, stretch=1)
-        self.polAx = self.figure.add_subplot(1, 1, 1, projection="polar")
+        plotsLayout.setSpacing(0)
+        hint = QLabel(POLAR_HINT)
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color: #666666")
+        hint.setContentsMargins(4, 2, 4, 0)
+        plotsLayout.addWidget(hint)
+        self.polarPlot = PolarPlot()
+        self.polarPlot.detectorClicked.connect(self._detectorClicked)
+        self.polarPlot.detectorHovered.connect(self._detectorHovered)
+        plotsLayout.addWidget(self.polarPlot, stretch=1)
         top.addWidget(plots)
-        # The Heatmap tab's panel is moved in here while this tab is shown (same view and settings)
-        self.heatmapHost = PanelHost()
-        top.addWidget(self.heatmapHost)
-        top.setSizes([450, 650])
+        self.tracePlot = TracePlot()
+        self.tracePlot.showAllRequested.connect(lambda: self.setTraceDetectors([]))
+        self.tracePlot.changed.connect(self._drawTraces)
+        top.addWidget(self.tracePlot)
+        top.setSizes([500, 600])
         right.addWidget(top)
 
         # The panels below the plots are dock widgets of a main window nested in this tab, tabbed together: the
@@ -366,13 +417,19 @@ class PolarizationTab(QWidget):
         self.addPlotButton.clicked.connect(self._addPlot)
         toolbar.addWidget(self.addPlotButton)
         self.clearSelectionButton = QPushButton("Clear selection")
-        self.clearSelectionButton.setToolTip("Unselect all runs: the polar plot and the heatmap show the overall "
-                                             "fit / their own trace again")
+        self.clearSelectionButton.setToolTip("Unselect all runs: the polar plot and the traces show the overall "
+                                             "fit / all pulses again")
         self.clearSelectionButton.clicked.connect(lambda: self.setSelectedRuns([]))
         toolbar.addWidget(self.clearSelectionButton)
+        self.exportOverviewButton = QPushButton("Export…")
+        self.exportOverviewButton.setToolTip("Save all overview plots with their legend / colour scale as one "
+                                             "picture (PNG or SVG). Right-click → Export... saves one plot only.")
+        self.exportOverviewButton.clicked.connect(self.exportOverview)
+        toolbar.addWidget(self.exportOverviewButton)
         self.selectionLabel = QLabel("")
-        self.selectionLabel.setToolTip("Hover a point: its run's fit is drawn in the polar plot and the mean of its "
-                                       "traces in the heatmap. Click: select / unselect the run (kept shown).")
+        self.selectionLabel.setToolTip("Hover a point: its run's fit is drawn in the polar plot and the trace plot "
+                                       "steps through its pulses only. Click: select / unselect the run (kept "
+                                       "shown).")
         toolbar.addWidget(self.selectionLabel)
         toolbar.addStretch(1)
         plotsAreaLayout.addLayout(toolbar)
@@ -386,6 +443,7 @@ class PolarizationTab(QWidget):
         self.overviewLegend = pg.LegendItem(verSpacing=-4)
         self.overviewLegend.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Maximum)
         self.legendView.addItem(self.overviewLegend, row=0, col=0)
+        _addOverviewExportAction(self.legendView, self.exportOverview)
         self.legendView.hide()
         self.colorBar = None   # colour scale of a numeric 'colour by' column
         plotsRow.addWidget(self.legendView)
@@ -434,14 +492,22 @@ class PolarizationTab(QWidget):
             # docked back into the tab row: show it, not the tab that was in front meanwhile
             QTimer.singleShot(0, self.overviewDock.raise_)
 
+    def _formParams(self):
+        """Fit settings edited in the form (the detector selection has its own check boxes)."""
+        return {k: v for k, v in self.session.state["polarization"].items() if k != "excludeDetectors"}
+
     def params(self):
         params = self.form.params()
+        params["excludeDetectors"] = sorted(self._excluded())
         self.session.state["polarization"] = dict(params)
         return params
 
     def reloadSettings(self):
         self._hoverRun = None
-        self.form.setParams(dict(self.session.state["polarization"]))
+        self._traceDetectors = set()
+        self._hoverDetector = None
+        self.form.setParams(self._formParams())
+        self.refreshDetectors()
         self.reloadTableSettings()
         self.showRunOverview(self.session.runPolarization)
 
@@ -565,6 +631,7 @@ class PolarizationTab(QWidget):
             widget = OverviewPlot()
             widget.choiceChanged.connect(lambda key, widget=widget: self._plotChoiceChanged(widget, key))
             widget.removeRequested.connect(self._removePlot)
+            widget.exportRequested.connect(self.exportOverview)
             self.plotSplitter.addWidget(widget)
             self.overviewPlots.append(widget)
         for widget in self.overviewPlots:
@@ -584,6 +651,32 @@ class PolarizationTab(QWidget):
         specs.append({"x": specs[-1].get("x", "run") if specs else "run", "y": y})
         self._refreshOverviewChoices()
         self._drawOverview()
+
+    def overviewExportParts(self):
+        """The overview plots and their legend / colour scale where they are on screen (without the column choices)."""
+        views = [widget.plotWidget for widget in self.overviewPlots]
+        if self.legendView.isVisible():
+            views.append(self.legendView)
+        area = self.plotSplitter.parentWidget()
+        corners = [view.mapTo(area, QPoint(0, 0)) for view in views]
+        x0, y0 = min(c.x() for c in corners), min(c.y() for c in corners)
+        return [(view, (c.x() - x0, c.y() - y0)) for view, c in zip(views, corners)]
+
+    def exportOverview(self, fileName=None):
+        """Save all overview plots and their legend as one PNG / SVG (asks for the file unless given)."""
+        from .. import RESULTS_DIR
+        from ..export import exportViews
+        if fileName is None:
+            folder = self.session.state["resultsTable"].get("file")
+            folder = Path(folder).parent if folder else RESULTS_DIR
+            fileName, _ = QFileDialog.getSaveFileName(self, "Export per-run overview", str(folder / "run_overview.png"),
+                                                      "PNG image (*.png);;SVG vector graphics (*.svg)")
+            if not fileName:
+                return
+        try:
+            exportViews(self.overviewExportParts(), fileName)
+        except Exception as e:
+            QMessageBox.warning(self, "PolStudio", f"Could not export the overview: {e}")
 
     def _removePlot(self, widget):
         specs = self.session.state["runOverview"]["plots"]
@@ -655,9 +748,29 @@ class PolarizationTab(QWidget):
         settings = self.session.state["runOverview"]
         colorKey = settings.get("color") if settings.get("color") in table else NONE_CHOICE
         markerKey = settings.get("marker") if settings.get("marker") in table else NONE_CHOICE
-        colors, colorLegend, scale = colorMapping(table[colorKey], colorKey) if colorKey else (None, [], None)
-        symbols, markerLegend = markerMapping(table[markerKey], markerKey) if markerKey else (None, [])
+        colors, colorLegend, scale, colorLabels = (colorMapping(table[colorKey], colorKey) if colorKey
+                                                   else (None, [], None, None))
+        symbols, markerLegend, markerLabels = (markerMapping(table[markerKey], markerKey) if markerKey
+                                               else (None, [], None))
         symbols = symbols or ["o"] * len(table)
+        # Legend: one entry per colour and per marker value (combined when both show the same column), each with
+        # the rows it stands for
+        prefix = lambda key: "" if key == "intMethod" else f"{overviewLabel(key)} = "
+        rowsOf = lambda rowLabels, label: np.array([l == label for l in rowLabels], dtype=bool)
+        if colorKey == markerKey and colorLegend and markerLegend:
+            entries = [(prefix(colorKey) + label, color, symbol, rowsOf(colorLabels, label))
+                       for (label, color), (_, symbol) in zip(colorLegend, markerLegend)]
+        else:
+            entries = ([(prefix(colorKey) + label, color, "o", rowsOf(colorLabels, label))
+                        for label, color in colorLegend]
+                       + [(prefix(markerKey) + label, NEUTRAL_COLOR, symbol, rowsOf(markerLabels, label))
+                          for label, symbol in markerLegend])
+        # Entries clicked off in the legend hide their points (in every plot); forget those no longer offered
+        self._hiddenLegend &= {entry[0] for entry in entries}
+        hidden = np.zeros(len(table), dtype=bool)
+        for label, _, _, rows in entries:
+            if label in self._hiddenLegend:
+                hidden |= rows
         self._overviewTable = table
         selected = set(self.selectedRuns())
         runs = pd.to_numeric(table["run"], errors="coerce") if "run" in table else pd.Series(np.nan, index=table.index)
@@ -667,7 +780,7 @@ class PolarizationTab(QWidget):
             c = np.asarray(colors or [PLOT_COLORS[index % len(PLOT_COLORS)]] * len(table))
             x, y = values(xKey), values(yKey)
             err = np.nan_to_num(values(f"{yKey} error")) if f"{yKey} error" in table else np.zeros_like(y)
-            ok = np.isfinite(x) & np.isfinite(y)
+            ok = np.isfinite(x) & np.isfinite(y) & ~hidden
             for color in dict.fromkeys(c[ok]):
                 sel = ok & (c == color)
                 if err[sel].any():
@@ -681,18 +794,13 @@ class PolarizationTab(QWidget):
             scatter.sigHovered.connect(self._pointsHovered)
             scatter.sigClicked.connect(self._pointsClicked)
             widget.plot.addItem(scatter)
-        # Legend: one entry per colour and per marker value (combined when both show the same column)
-        prefix = lambda key: "" if key == "intMethod" else f"{overviewLabel(key)} = "
-        if colorKey == markerKey and colorLegend and markerLegend:
-            entries = [(prefix(colorKey) + label, color, symbol)
-                       for (label, color), (_, symbol) in zip(colorLegend, markerLegend)]
-        else:
-            entries = ([(prefix(colorKey) + label, color, "o") for label, color in colorLegend]
-                       + [(prefix(markerKey) + label, NEUTRAL_COLOR, symbol) for label, symbol in markerLegend])
-        for label, color, symbol in entries:
-            # An empty ScatterPlotItem keeps its style (an empty PlotDataItem's legend sample would be grey)
-            self.overviewLegend.addItem(pg.ScatterPlotItem(symbol=symbol, size=8, brush=pg.mkBrush(color), pen=None),
-                                        label)
+        for label, color, symbol, _ in entries:
+            # An empty ScatterPlotItem keeps its style (an empty PlotDataItem's legend sample would be grey). It is
+            # in no plot: clicking its sample toggles only its visibility, which hides / shows the entry's points.
+            sample = pg.ScatterPlotItem(symbol=symbol, size=8, brush=pg.mkBrush(color), pen=None)
+            sample.setVisible(label not in self._hiddenLegend)
+            sample.visibleChanged.connect(lambda sample=sample, label=label: self._legendToggled(label, sample))
+            self.overviewLegend.addItem(sample, label)
         if scale is not None:
             cmap, lo, hi = scale
             self.colorBar = pg.ColorBarItem(values=(lo, hi), colorMap=cmap, interactive=False, width=15,
@@ -702,6 +810,17 @@ class PolarizationTab(QWidget):
             width = self.overviewLegend.boundingRect().width() if entries else 0
             self.legendView.setFixedWidth(int(max(width, 90 if scale is not None else 0)) + 20)
             self.legendView.show()
+            # Shown again at the same size the view gets no resize event and its layout keeps the size it shrank
+            # to while hidden (a colour scale added then would be squashed flat): fit it to the view
+            self.legendView.ci.setGeometry(QRectF(0, 0, self.legendView.width(), self.legendView.height()))
+
+    def _legendToggled(self, label, sample):
+        if sample.isVisible():
+            self._hiddenLegend.discard(label)
+        else:
+            self._hiddenLegend.add(label)
+        # Redrawing replaces the clicked legend sample: do it after its click handling has finished
+        QTimer.singleShot(0, self._drawOverview)
 
     def _pointTip(self, table, row):
         """Tooltip of one overview point: the run's fit values and all its other columns."""
@@ -732,7 +851,7 @@ class PolarizationTab(QWidget):
         self._refreshShownRuns()
 
     def shownRuns(self):
-        """Runs the polar plot and the heatmap show: the hovered one, else the selected ones with a per-run fit."""
+        """Runs the polar and trace plots show: the hovered one, else the selected ones with a per-run fit."""
         overview = self.session.runPolarization
         if overview is None or "run" not in overview:
             return []
@@ -768,6 +887,7 @@ class PolarizationTab(QWidget):
         if runs != self._shownRuns or force:
             self._shownRuns = runs
             self._drawPolar()
+            self._drawTraces()
             self.runsShown.emit(runs)
         self._refreshSelectionLabel()
 
@@ -779,20 +899,109 @@ class PolarizationTab(QWidget):
             text = f"showing run {self._hoverRun}" + (f" ({text})" if selected else "")
         self.selectionLabel.setText(text)
 
-    # ------------------------------------------------------------------ fit
-    def onProcessedChanged(self):
+    # ------------------------------------------------------------------ detectors in the fit
+    def _excluded(self):
+        return {int(d) for d in self.session.state["polarization"].get("excludeDetectors") or []}
+
+    def _fitDetectors(self):
+        """Detectors the fit can use: those of the peak results, else the loaded ones. Returns {detector: angle}."""
+        s = self.session
+        if s.results is not None and len(s.results):
+            angles = (s.results.groupby("detector")["Angles"].first() if "Angles" in s.results
+                      else pd.Series(dtype=float))
+            return {int(d): angles.get(d) for d in sorted(s.resultsDetectors)}
+        if s.raw is not None:
+            table = getattr(s.loader, "angles", None)
+            angles = (dict(zip(table["detector"].astype(int), table["Angles"]))
+                      if isinstance(table, pd.DataFrame) and "Angles" in table else {})
+            return {int(d): angles.get(int(d)) for d in s.raw["detector"].values}
+        return {}
+
+    def refreshDetectors(self):
+        """One check box per detector of the peak results (ticked = in the fit)."""
+        for box in self.detectorBoxes.values():
+            box.setParent(None)
+        self.detectorBoxes = {}
+        detectors = self._fitDetectors()
+        excluded = self._excluded()
+        for i, (det, angle) in enumerate(detectors.items()):
+            label = self._detectorName(det)
+            if angle is not None and np.isfinite(angle):
+                label += f" {angle:g}°"
+            box = QCheckBox(label)
+            box.setChecked(det not in excluded)
+            box.toggled.connect(lambda on, det=det: self.setChannelSelected(det, on))
+            self.detectorGrid.addWidget(box, i // 4, i % 4)
+            self.detectorBoxes[det] = box
+        self.detectorHint.setVisible(not detectors)
+        self._refreshDetectorTitle()
+
+    def _detectorName(self, detector):
+        return f"ToF {detector}" if self.session.state.get("dataFormat") == "nxs" else f"CH{int(detector):02d}"
+
+    def _refreshDetectorTitle(self):
+        n = sum(box.isChecked() for box in self.detectorBoxes.values())
+        self.detectorBox.setTitle(f"Detectors in the fit ({n}/{len(self.detectorBoxes)})" if self.detectorBoxes
+                                  else "Detectors in the fit")
+
+    def setChannelSelected(self, detector, on):
+        """Include (on) or exclude a detector from the next fit; also called when an ADC channel is (un)ticked in
+        the Data dock."""
+        detector = int(detector)
+        excluded = self._excluded()
+        if on:
+            excluded.discard(detector)
+        else:
+            excluded.add(detector)
+        box = self.detectorBoxes.get(detector)
+        if box is not None and box.isChecked() != on:
+            box.blockSignals(True)
+            box.setChecked(on)
+            box.blockSignals(False)
+        self._setExcluded(excluded)
+
+    def _checkAllDetectors(self, on):
+        for box in self.detectorBoxes.values():
+            box.blockSignals(True)
+            box.setChecked(on)
+            box.blockSignals(False)
+        excluded = self._excluded()
+        if on:
+            excluded -= set(self.detectorBoxes)
+        else:
+            excluded |= set(self.detectorBoxes)
+        self._setExcluded(excluded)
+
+    def _setExcluded(self, excluded):
+        self.session.state["polarization"]["excludeDetectors"] = sorted(int(d) for d in excluded)
+        self._refreshDetectorTitle()
+        s = self.session
+        if s.polarization is not None:
+            text = self.resultLabel.text()
+            if not s.polarizationIsCurrent():
+                self.markOutdated()
+            elif text.startswith("Outdated") and "\n\n" in text:   # back to the fitted selection
+                self.resultLabel.setText(text.split("\n\n", 1)[1])
         self.refreshOverviewStatus()
+
+    # ------------------------------------------------------------------ fit
+    def onResultsChanged(self):
+        self._drawTraces()
+
+    def onProcessedChanged(self):
+        self.tracePlot.transmissionCheck.setEnabled(self._hasTransmission())
+        self.refreshOverviewStatus()
+        self._drawTraces()
+
+    def onCalibrationChanged(self):
+        self.tracePlot.transmissionCheck.setEnabled(self._hasTransmission())
+        self._drawTraces()
 
     def markOutdated(self):
         if self.resultLabel.text() and not self.resultLabel.text().startswith("Outdated"):
             self.resultLabel.setText("Outdated – the channel selection or inputs changed; fit again\n\n"
                                      + self.resultLabel.text())
         self.refreshOverviewStatus()
-
-    def resetPolAxis(self):
-        self.figure.delaxes(self.polAx)
-        self.polAx = self.figure.add_subplot(1, 1, 1, projection="polar")
-        return self.polAx
 
     def _fits(self, polarization):
         """{basis: fit} to show: every basis of the session's last fit, or just the given one."""
@@ -823,6 +1032,9 @@ class PolarizationTab(QWidget):
                 lines.append("  (no transmission correction)")
             for warning in fit.get("warnings") or []:
                 lines.append(f"  Warning: {warning}")
+        excluded = next(iter(fits.values()))["settings"].get("excludeDetectors")
+        if excluded:
+            lines.append(f"excluded detectors: {', '.join(str(d) for d in excluded)}")
         source = next(iter(fits.values()))["settings"].get("errorSource", "noise")
         lines.append(f"errors: {ERROR_SOURCES.get(source, source)}"
                      + (", fit weighted with them" if any(f["settings"].get("weightByError") for f in fits.values())
@@ -853,19 +1065,18 @@ class PolarizationTab(QWidget):
         elif self.session.polarization is not None and self.session.polarization.get("points"):
             self._drawFits(self._basisEntries(self._fits(self.session.polarization)))
         else:
-            self.resetPolAxis()
-            self.canvas.draw_idle()
+            self._drawFits([], "")
 
     @staticmethod
     def _basisEntries(fits):
         """What _drawFits draws for {basis: fit}: one colour / marker / line style per signal basis."""
         entries = []
         for basis, fit in fits.items():
-            color, marker, _, lineStyle, _ = basisStyle(basis)
+            color, _, symbol, _, penStyle = basisStyle(basis)
             p, e = fit["params"], fit["errors"]
             label = (SIGNAL_BASES.get(basis, basis) if len(fits) > 1
                      else f"P_lin = {p['Plin']:.3f} ± {e['Plin']:.3f}, φ = {p['phi']:.1f} ± {e['phi']:.1f}°")
-            entries.append({"fit": fit, "color": color, "marker": marker, "lineStyle": lineStyle, "label": label})
+            entries.append({"fit": fit, "color": color, "symbol": symbol, "penStyle": penStyle, "label": label})
         return entries
 
     def _runEntries(self, runs):
@@ -885,7 +1096,7 @@ class PolarizationTab(QWidget):
         if len(runs) == 1:
             run = runs[0]
             fits = {b: f for b in bases(run) if (f := self.session.runFit(run, b)) is not None}
-            title = f"Run {run}: " + ("detector mean / fitted scale, ±1σ" if fits else "no fit")
+            title = f"Run {run}: " + (f"detector mean / fitted scale, {BAR_LABEL}" if fits else "no fit")
             return self._basisEntries(fits), title
         entries = []
         colors = _categoryColors(len(runs))
@@ -896,66 +1107,131 @@ class PolarizationTab(QWidget):
             if fit is None:
                 continue
             p, e = fit["params"], fit["errors"]
-            entries.append({"fit": fit, "color": colors[k], "marker": RUN_MARKERS[k % len(RUN_MARKERS)],
-                            "lineStyle": "-", "label": f"run {run}: P_lin = {p['Plin']:.3f} ± {e['Plin']:.3f}, "
-                                                       f"φ = {p['phi']:.1f} ± {e['phi']:.1f}°"})
-        return entries, f"Runs ({SIGNAL_BASES.get(main, main)}): detector mean / fitted scale, ±1σ"
+            entries.append({"fit": fit, "color": colors[k], "symbol": RUN_SYMBOLS[k % len(RUN_SYMBOLS)],
+                            "penStyle": Qt.PenStyle.SolidLine,
+                            "label": f"run {run}: P_lin = {p['Plin']:.3f} ± {e['Plin']:.3f}, "
+                                     f"φ = {p['phi']:.1f} ± {e['phi']:.1f}°"})
+        return entries, f"Runs ({SIGNAL_BASES.get(main, main)}): detector mean / fitted scale, {BAR_LABEL}"
 
-    def _drawFits(self, entries, title="Detector mean / fitted scale, ±1σ"):
+    def _drawFits(self, entries, title=f"Detector mean / fitted scale, {BAR_LABEL}"):
         """
-        Polar plot of every fit: points with ±1σ error bars and the model, each divided by its fitted scale so
-        signals of different size (heights, areas) overlay. entries: [{fit, color, marker, lineStyle, label}].
+        Polar plot of every fit: detector means with the error of one trace and the model, each divided by its fitted
+        scale so signals of different size (heights, areas) overlay. entries: [{fit, color, symbol, penStyle, label}].
         """
-        ax = self.resetPolAxis()
-        single = len(entries) == 1
-        rMax = 0.0
-        for k, entry in enumerate(entries):
-            fit = entry["fit"]
-            points = fit.get("points")
-            if not points:
-                continue
-            color, marker, lineStyle = entry["color"], entry["marker"], entry["lineStyle"]
-            p, e = fit["params"], fit["errors"]
-            scale = p.get("scale") or 1.0
-            # One marker per detector: mean over its traces with the propagated 1σ of that mean (every trace is in
-            # the Fit points table); the fits are nudged apart in angle so their markers do not hide each other
-            perDet = (pd.DataFrame(points).groupby("detector")
-                      .agg(angle=("angle", "first"), y=("corrected", "mean"),
-                           var=("corrected error", lambda e: np.nansum(np.square(e)) / max(np.isfinite(e).sum(), 1) ** 2
-                                if np.isfinite(e).any() else np.nan), n=("corrected", "size")).reset_index())
-            nudge = 0.0 if single else 1.5 * (k - (len(entries) - 1) / 2)
-            theta = np.deg2rad(perDet["angle"].to_numpy(dtype=float) + nudge)
-            y = perDet["y"].to_numpy(dtype=float) / scale
-            err = np.sqrt(perDet["var"].to_numpy(dtype=float)) / scale
-            ax.errorbar(theta, y, yerr=np.where(np.isfinite(err), err, 0), fmt=marker, color=color, markersize=5,
-                        capsize=2, elinewidth=1, linewidth=0)
-            beta2 = p.get("beta2", fit["settings"].get("beta", 2.0))
-            phiRad = np.deg2rad(p["phi"])
-            thetaFit = np.linspace(0, 2 * np.pi, 361)
-            model = polarization_model(thetaFit, p["Plin"], phiRad, beta2, 1.0)
-            ax.plot(thetaFit, model, color=color, linestyle=lineStyle, linewidth=1.5, label=entry["label"])
-            top = float(np.nanmax(np.concatenate([model, y + np.nan_to_num(err)])))
-            rMax = max(rMax, top)
-            if p["Plin"] > 0.015:
-                for angle in (phiRad, phiRad + np.pi):
-                    ax.plot([angle, angle], [0, top], color=color if not single else "orange",
-                            linestyle=lineStyle, linewidth=1, alpha=0.8)
-            if single:
-                for t, r, det in zip(theta, y, perDet["detector"]):
-                    ax.annotate(str(det), xy=(t, r), xytext=(t, r + 0.08 * max(rMax, 1e-9)), fontsize=7,
-                                ha="center", va="center")
-        ax.set_theta_zero_location("E")   # 0° on the right, counter-clockwise like the other polar plots
-        ax.set_theta_direction(1)
-        ax.set_yticks([])
-        if rMax > 0:
-            ax.set_ylim(0, rMax * 1.15)
-        # Below the plot, so it never covers points; the result panel lists φ and χ² of every basis
-        if entries:
-            short = all(len(entry["label"]) <= 25 for entry in entries)
-            ax.legend(loc="upper center", bbox_to_anchor=(0.5, -0.06), fontsize=7,
-                      ncol=2 if short and not single else 1, frameon=False, handlelength=2.5)
-        ax.set_title(title, fontsize=9)
-        self.canvas.draw_idle()
+        self.polarPlot.draw(entries, title, lambda theta, plin, phi, beta2: polarization_model(theta, plin, phi,
+                                                                                               beta2, 1.0),
+                            detectorName=self._detectorName)
+        self.polarPlot.setSelection(self._traceColors(self._traceDetectors))
+
+    # ------------------------------------------------------------------ traces of the clicked detectors
+    def _detectorClicked(self, detector, additive):
+        if additive:
+            self.setTraceDetectors(self._traceDetectors ^ {detector})
+        else:   # click: only this detector; clicking the only selected one again shows all
+            self.setTraceDetectors([] if self._traceDetectors == {detector} else [detector])
+
+    def _detectorHovered(self, detector):
+        if detector != self._hoverDetector:
+            self._hoverDetector = detector
+            self._drawTraces()
+
+    def traceDetectors(self):
+        """Detectors whose traces are drawn because they were clicked in the polar plot (empty: all)."""
+        return sorted(self._traceDetectors)
+
+    def setTraceDetectors(self, detectors):
+        self._traceDetectors = {int(d) for d in detectors}
+        self.polarPlot.setSelection(self._traceColors(self._traceDetectors))
+        self._drawTraces()
+
+    def _processedDetectors(self):
+        data = self.session.processed
+        return [] if data is None else [int(d) for d in data["detector"].values]
+
+    def _traceColors(self, detectors):
+        """{detector: colour}: one fixed colour per detector of the processed data (same in both plots)."""
+        everything = sorted(set(self._processedDetectors()) | set(detectors))
+        palette = dict(zip(everything, _categoryColors(len(everything))))
+        return {d: palette[d] for d in detectors}
+
+    def _hasTransmission(self):
+        calib = self.session.transmissionCalib
+        return calib is not None and len(calib) > 0
+
+    def _syncNavigator(self, runs):
+        """Fill the pulse navigator with the pulses of the shown runs (all without); pulse index of every row."""
+        data = self.session.processed
+        key = (id(data), tuple(runs))
+        if key != self._navigatorKey:
+            table = traceTable(data)
+            pulses = np.arange(len(table))
+            if runs:
+                traceRuns = self.session.traceRuns(data)
+                if traceRuns is not None and np.isin(traceRuns, runs).any():
+                    pulses = np.flatnonzero(np.isin(traceRuns, runs))
+            self._navigatorKey, self._navigatorPulses = key, pulses
+            self.tracePlot.navigator.setTraces(table.iloc[pulses])
+        return self._navigatorPulses
+
+    def _transmission(self, detectors, photonEnergy, notes):
+        """Transmission factor of every detector (1 where scaling is off or no coefficient); notes what it did."""
+        if not (self._hasTransmission() and self.tracePlot.transmissionCheck.isChecked()):
+            return np.ones(len(detectors))
+        factors, electronEnergy = self.session.transmissionFactors(detectors, photonEnergy)
+        unscaled = [d for d, f in zip(detectors, factors) if not np.isfinite(f)]
+        notes.append("scaled by transmission" + (f" (E_e = {electronEnergy:.1f} eV)" if electronEnergy is not None
+                                                 else "") + (f", no coefficient for {unscaled}" if unscaled else ""))
+        return np.where(np.isfinite(factors), factors, 1.0)
+
+    def _drawTraces(self):
+        """
+        The traces of the hovered detector, else of the clicked ones (all without a click), in the pulse chosen with
+        the trace plot's navigator (one of the shown runs while some are), with the peaks of the Peaks tab.
+        """
+        plot = self.tracePlot
+        plot.transmissionCheck.setEnabled(self._hasTransmission())
+        plot.allButton.setEnabled(bool(self._traceDetectors))
+        data = self.session.processed
+        if data is None or not data.sizes.get("pulse"):
+            plot.clear()
+            plot.label.setText("Apply the preprocessing to see the traces")
+            return
+        detectors = self._processedDetectors()
+        hovered = self._hoverDetector if self._hoverDetector in detectors else None
+        chosen = [hovered] if hovered is not None else [d for d in detectors if d in self._traceDetectors] or detectors
+        rows = [detectors.index(d) for d in chosen]
+        colors = self._traceColors(chosen)
+        samples = data["sample"].values.astype(float)
+        runs = self._shownRuns or []
+        notes = []
+        if hovered is not None:
+            notes.append(f"hovering {self._detectorName(hovered)} (click to keep it)")
+        which = (", ".join(self._detectorName(d) for d in chosen) if hovered is not None or self._traceDetectors
+                 else f"all {len(chosen)} detectors")
+        pulses = self._syncNavigator(runs)
+        if runs and len(pulses) < data.sizes["pulse"]:
+            notes.insert(0, f"pulses of run {', '.join(str(r) for r in runs)}")
+        i = int(pulses[min(plot.navigator.position() or 0, len(pulses) - 1)])
+        trainId, pulseId = data["pulse"].to_index()[i]
+        factors = self._transmission(chosen, self.session.photonEnergyOfTrain(trainId), notes)
+        traces = np.nan_to_num(np.asarray(data.isel(pulse=i).transpose("detector", "sample").values,
+                                          dtype=float))[rows] * factors[:, None]
+        plot.clear(f"Traces of {which}: train {trainId}, pulse {pulseId}")
+        results = self.session.results
+        peaks = None
+        if plot.peaksCheck.isChecked() and results is not None and len(results):
+            peaks = results[(results["trainId"] == trainId) & (results["pulseId"] == pulseId)
+                            & results["detector"].isin(chosen)]
+            notes.append(f"{len(peaks)} peaks (purple: height and width, green: baseline, red: Gaussian, "
+                         f"yellow: EMG)")
+        widthFraction = self.session.state["peaks"].get("widthFraction") or 0.5
+        for d, trace, factor in zip(chosen, traces, factors):
+            plot.addCurve(samples, trace, colors[d], self._detectorName(d))
+            if peaks is not None:
+                for _, row in peaks[peaks["detector"] == d].iterrows():
+                    drawPeak(plot.plot, samples, trace, row, widthFraction, scale=factor)
+        plot.setLegendColumns(len(chosen))
+        plot.label.setText("; ".join(dict.fromkeys(notes)))
 
     def _showPoints(self, fits):
         tables = [pd.DataFrame(fit["points"]).assign(basis=SIGNAL_BASES.get(b, b))

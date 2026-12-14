@@ -6,6 +6,7 @@ from PyQt6.QtWidgets import (QCheckBox, QComboBox, QFormLayout, QGroupBox, QHBox
                              QSplitter, QVBoxLayout, QWidget)
 
 from ..session import DEFAULT_PEAK_PARAMS, PEAK_TOGGLES
+from ToFPipeline import emg
 from .navigator import DetectorSelector, TraceNavigator, traceTable
 from .pandas_model import PandasModel, makeTableView
 from .params import ParamForm
@@ -29,10 +30,57 @@ PEAK_TOOLTIPS = {
                     "baseline-corrected trace, with the noise floor as the error of every sample (so the fit errors "
                     "are the noise propagated, like those of the peak height / area). Needed for the 'Gaussian "
                     "height' / 'Gaussian area' signal bases.",
-    "gaussUpperHalf": "Fit only the samples above half the peak height (less sensitive to tails and background)",
-    "gaussRoiWidth": "Fit region in peak widths on each side (empty = 2 with the upper half, 1 without); "
-                     "never wider than the per-peak baseline",
+    "fitEMG": "Fit an exponentially modified Gaussian to every peak (PeakFinder.fitEMG): a Gaussian convolved with "
+              "an exponential tail towards later times, the shape a peak that is Gaussian in energy takes in time "
+              "of flight (E ~ 1/t^2). Same baseline, region and noise errors as the Gaussian fit, always on all "
+              "samples of the region. Needed for the 'EMG height' / 'EMG area' signal bases.",
+    "gaussUpperHalf": "Gaussian fit only: fit only the samples above half the peak height (less sensitive to tails "
+                      "and background)",
+    "gaussRoiWidth": "Fit region in peak widths on each side (empty = 2 with the upper half or for the EMG, 1 "
+                     "without); never wider than the per-peak baseline",
 }
+
+
+def drawPeak(plot, x, y, row, widthFraction, scale=1.0):
+    """
+    Peak marker and width line of one row of the peak results on its trace y (x: its samples); with a per-peak
+    baseline also the baseline and the corrected trace, and the Gaussian / EMG fits. scale multiplies all heights
+    (y must be scaled already), e.g. by the transmission coefficient.
+    """
+    pos = int(np.clip(row["pos"], 0, len(y) - 1))  # positional index into the trace (see PeakFinder.process)
+    bl, br = row.get("baseline left", np.nan), row.get("baseline right", np.nan)
+    # NaN = baseline off, 0/0 = the walk found no baseline
+    if np.isfinite(bl) and np.isfinite(br) and not (bl == 0 and br == 0):
+        bl, br = int(pos + bl), int(pos + br)
+        if 0 <= bl < br < len(y):
+            slope = (y[br] - y[bl]) / (br - bl)
+            plot.plot([x[bl], x[br]], [y[bl], y[br]], pen=pg.mkPen(TOL["green"], width=1.5,
+                                                                  style=Qt.PenStyle.DashLine))
+            plot.plot([x[bl], x[br]], [y[bl], y[br]], pen=None, symbol="t1", symbolSize=8,
+                      symbolBrush=TOL["green"], symbolPen=None)
+            k = np.arange(bl, br + 1)
+            plot.plot(x[k], y[k] - (y[bl] + slope * (k - bl)), pen=pg.mkPen(TOL["green"], width=1,
+                                                                             style=Qt.PenStyle.DotLine))
+    # Marker and width line straight from the results: height and widths are measured on the
+    # baseline-corrected trace (dotted), so they sit on that trace, not on the raw one
+    plot.plot([x[pos]], [scale * row["height"]], pen=None, symbol="o", symbolSize=7,
+              symbolBrush=TOL["purple"], symbolPen=None)
+    h = scale * row["height"] * widthFraction
+    plot.plot([x[pos] + row["width left"], x[pos] + row["width right"]], [h, h],
+              pen=pg.mkPen(TOL["purple"], width=2))
+    # Gaussian fit, also on the baseline-corrected trace (centre and sigma in positional samples)
+    amp, center, sigma = (row.get(k, np.nan) for k in ("gauss_amplitude", "gauss_center", "gauss_sigma"))
+    if np.isfinite(amp) and np.isfinite(center) and np.isfinite(sigma) and sigma > 0:
+        t = np.linspace(center - 4 * sigma, center + 4 * sigma, 200)
+        t = t[(t >= 0) & (t <= len(y) - 1)]
+        plot.plot(x[0] + t, scale * amp * np.exp(-0.5 * ((t - center) / sigma) ** 2),
+                  pen=pg.mkPen(TOL["red"], width=1.5))
+    # EMG fit, same coordinates; the tail reaches further to the right
+    area, mu, sigma, tau = (row.get(k, np.nan) for k in ("emg_area", "emg_center", "emg_sigma", "emg_tau"))
+    if all(np.isfinite(v) for v in (area, mu, sigma, tau)) and sigma > 0 and tau > 0:
+        t = np.linspace(mu - 4 * sigma, mu + 4 * sigma + 6 * tau, 300)
+        t = t[(t >= 0) & (t <= len(y) - 1)]
+        plot.plot(x[0] + t, scale * emg(t, area, mu, sigma, tau), pen=pg.mkPen(TOL["yellow"], width=1.5))
 
 
 class PeaksTab(QWidget):
@@ -137,9 +185,10 @@ class PeaksTab(QWidget):
         if results is not None and len(results):
             nPulses = results.groupby(["trainId", "pulseId"]).ngroups
             text = f"{len(results)} peaks in {nPulses} pulses ({results['detector'].nunique()} detectors)"
-            if "gauss_amplitude" in results:
-                failed = int(results["gauss_amplitude"].isna().sum())
-                text += f"; Gaussian fit failed for {failed}" if failed else "; Gaussian fits OK"
+            for column, name in (("gauss_amplitude", "Gaussian"), ("emg_amplitude", "EMG")):
+                if column in results:
+                    failed = int(results[column].isna().sum())
+                    text += f"; {name} fit failed for {failed}" if failed else f"; {name} fits OK"
             self.summaryLabel.setText(text)
         else:
             self.summaryLabel.setText("No peaks found" if results is not None else "")
@@ -181,40 +230,10 @@ class PeaksTab(QWidget):
             if peaks is not None:
                 p = peaks[peaks["detector"] == det]
                 for _, row in p.iterrows():
-                    self._drawPeak(plot, x, y, row, widthFraction)
+                    drawPeak(plot, x, y, row, widthFraction)
             if self.showRegions.isChecked():
                 self._addRegions(plot)
         self._placeRegions()
-
-    def _drawPeak(self, plot, x, y, row, widthFraction):
-        """Peak marker and width line; with a per-peak baseline also the baseline and the corrected trace."""
-        pos = int(np.clip(row["pos"], 0, len(y) - 1))  # positional index into the trace (see PeakFinder.process)
-        bl, br = row.get("baseline left", np.nan), row.get("baseline right", np.nan)
-        # NaN = baseline off, 0/0 = the walk found no baseline
-        if np.isfinite(bl) and np.isfinite(br) and not (bl == 0 and br == 0):
-            bl, br = int(pos + bl), int(pos + br)
-            if 0 <= bl < br < len(y):
-                slope = (y[br] - y[bl]) / (br - bl)
-                plot.plot([x[bl], x[br]], [y[bl], y[br]], pen=pg.mkPen(TOL["green"], width=1.5,
-                                                                      style=Qt.PenStyle.DashLine))
-                plot.plot([x[bl], x[br]], [y[bl], y[br]], pen=None, symbol="t1", symbolSize=8,
-                          symbolBrush=TOL["green"], symbolPen=None)
-                k = np.arange(bl, br + 1)
-                plot.plot(x[k], y[k] - (y[bl] + slope * (k - bl)), pen=pg.mkPen(TOL["green"], width=1, style=Qt.PenStyle.DotLine))
-        # Marker and width line straight from the results: height and widths are measured on the
-        # baseline-corrected trace (dotted), so they sit on that trace, not on the raw one
-        plot.plot([x[pos]], [row["height"]], pen=None, symbol="o", symbolSize=7,
-                  symbolBrush=TOL["purple"], symbolPen=None)
-        h = row["height"] * widthFraction
-        plot.plot([x[pos] + row["width left"], x[pos] + row["width right"]], [h, h],
-                  pen=pg.mkPen(TOL["purple"], width=2))
-        # Gaussian fit, also on the baseline-corrected trace (centre and sigma in positional samples)
-        amp, center, sigma = (row.get(k, np.nan) for k in ("gauss_amplitude", "gauss_center", "gauss_sigma"))
-        if np.isfinite(amp) and np.isfinite(center) and np.isfinite(sigma) and sigma > 0:
-            t = np.linspace(center - 4 * sigma, center + 4 * sigma, 200)
-            t = t[(t >= 0) & (t <= len(y) - 1)]
-            plot.plot(x[0] + t, amp * np.exp(-0.5 * ((t - center) / sigma) ** 2),
-                      pen=pg.mkPen(TOL["red"], width=1.5))
 
     def _addRegions(self, plot):
         for key, color in (("roi", (68, 119, 170, 30)), ("noiseRegion", (238, 102, 119, 40))):

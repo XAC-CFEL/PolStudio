@@ -16,6 +16,8 @@ BASIS_STYLE = {
     "fwhm area": (TOL["red"], "s", "s", "--", Qt.PenStyle.DashLine),
     "gauss_amplitude": (TOL["green"], "^", "t1", "-.", Qt.PenStyle.DashDotLine),
     "gauss_area": (TOL["purple"], "D", "d", ":", Qt.PenStyle.DotLine),
+    "emg_amplitude": (TOL["yellow"], "v", "t", (0, (5, 1)), Qt.PenStyle.DashDotDotLine),
+    "emg_area": (TOL["cyan"], "p", "p", (0, (1, 1)), Qt.PenStyle.DotLine),
 }
 
 

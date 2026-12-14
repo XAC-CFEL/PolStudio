@@ -53,7 +53,6 @@ class MainWindow(QMainWindow):
         self.peaksTab = PeaksTab(session)
         self.calibrationTab = CalibrationTab(session)
         self.heatmapTab = HeatmapTab(session)
-        # One heatmap panel, shown on the Heatmap or the Polarization tab (whichever is open)
         self.heatmapHost = PanelHost()
         self.heatmapHost.adopt(self.heatmapTab)
         self.polarizationTab = PolarizationTab(session)
@@ -118,7 +117,6 @@ class MainWindow(QMainWindow):
         self.dataPanel.updateRequested.connect(self.updateSelection)
         self.tabs.currentChanged.connect(lambda _: self.dataPanel.setUpdateTarget(self.tabs.tabText(self.tabs.currentIndex())))
         self.dataPanel.setUpdateTarget(self.tabs.tabText(self.tabs.currentIndex()))
-        self.tabs.currentChanged.connect(self._moveHeatmap)
         self.inspectTab.recutRequested.connect(self.recut)
         self.inspectTab.trainChanged.connect(self.preprocessTab.setStartTrain)
         self.preprocessTab.previewRequested.connect(self.preview)
@@ -130,11 +128,11 @@ class MainWindow(QMainWindow):
         self.calibrationTab.saveRequested.connect(self.saveCalibrationDialog)
         self.calibrationTab.photonEnergiesChanged.connect(self.onResultsChanged)
         self.polarizationTab.fitRequested.connect(self.fitPolarization)
+        self.dataPanel.channelToggled.connect(self.polarizationTab.setChannelSelected)
         self.polarizationTab.fitRunsRequested.connect(self.fitRuns)
         self.polarizationTab.chooseTableRequested.connect(self.chooseResultsTable)
         self.polarizationTab.appendRequested.connect(lambda: self.appendToResultsTable(auto=False))
         self.polarizationTab.loadAuxRequested.connect(self.loadAuxDataDialog)
-        self.polarizationTab.runsShown.connect(self._overviewRunsShown)
         preferences().changed.connect(self._preferencesChanged)
 
     # ------------------------------------------------------------------ helpers
@@ -303,6 +301,8 @@ class MainWindow(QMainWindow):
         self.peaksTab.onResultsChanged()
         self.calibrationTab.onResultsChanged()
         self.heatmapTab.redraw()
+        self.polarizationTab.refreshDetectors()
+        self.polarizationTab.onResultsChanged()
         self.polarizationTab.refreshOverviewStatus()
         self._refreshInfo()
 
@@ -321,6 +321,7 @@ class MainWindow(QMainWindow):
         self.calibrationTab.onCalibrationChanged(warnings)
         self.peaksTab.redraw()
         self.heatmapTab.redraw()
+        self.polarizationTab.onCalibrationChanged()
         self.polarizationTab.refreshOverviewStatus()
 
     def _calibrationDir(self):
@@ -353,19 +354,6 @@ class MainWindow(QMainWindow):
         print(f"Saved calibration to {path}")
         self.onCalibrationChanged()
 
-    def _moveHeatmap(self, _index):
-        if self.tabs.currentWidget() is self.polarizationTab:
-            self.polarizationTab.heatmapHost.adopt(self.heatmapTab)
-            self.heatmapTab.showRuns(self.polarizationTab.shownRuns())
-        elif self.tabs.currentWidget() is self.heatmapHost:
-            self.heatmapHost.adopt(self.heatmapTab)
-            self.heatmapTab.showRuns([])   # the Heatmap tab shows its own trace
-
-    def _overviewRunsShown(self, runs):
-        # The heatmap follows the overview only while it is shown next to it
-        if self.tabs.currentWidget() is self.polarizationTab:
-            self.heatmapTab.showRuns(runs)
-
     def fitRuns(self, params):
         if self.session.results is None or not len(self.session.results):
             return self.error("Find peaks first (Peaks tab)")
@@ -373,7 +361,7 @@ class MainWindow(QMainWindow):
                      "Fitting the polarization of every run")
 
     def fitPolarization(self, params):
-        # Runs in the GUI thread: the fit is fast and the tab draws it into the embedded matplotlib figure
+        # Runs in the GUI thread: the fit is fast and the tab draws it right away
         try:
             result = self.session.fitPolarization(params)
         except Exception as e:
@@ -446,13 +434,14 @@ class MainWindow(QMainWindow):
                 "peaks": self.peaksTab.grid.view, "peak_histogram": self.peaksTab.histPlot,
                 "energy_calibration": self.calibrationTab.energyPlot,
                 "transmission": self.calibrationTab.transPlot,
-                "heatmap": self.heatmapTab.currentView()}
+                "heatmap": self.heatmapTab.currentView(),
+                "polarization": self.polarizationTab.polarPlot,
+                "polarization_traces": self.polarizationTab.tracePlot.plotWidget}
 
     def _save(self, folder):
         QApplication.setOverrideCursor(Qt.CursorShape.BusyCursor)
         try:
-            folder = exportSession(self.session, folder, views=self._views(),
-                                   polarizationFigure=self.polarizationTab.figure)
+            folder = exportSession(self.session, folder, views=self._views())
         except Exception as e:
             return self.error(f"Saving failed: {type(e).__name__}: {e}")
         finally:

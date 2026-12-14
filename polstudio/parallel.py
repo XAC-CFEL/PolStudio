@@ -73,7 +73,7 @@ def _stepsOnData(job):
 
 def _findPeaks(job):
     from .session import findPeaksIn
-    return findPeaksIn(job["data"], job["peakConfig"], job["params"], job.get("gaussParams"))
+    return findPeaksIn(job["data"], job["peakConfig"], job["params"], job.get("gaussParams"), job.get("emgParams"))
 
 
 def workerLoadAndPreprocess(job):
@@ -148,11 +148,12 @@ def preprocess(session, executor, steps, log=print, detectors=None):
     return data
 
 
-def findPeaks(session, executor, data, params, gaussParams=None, log=print):
-    """Parallel PeakFinder.process (and PeakFinder.fitGaussians with gaussParams); returns the combined results."""
+def findPeaks(session, executor, data, params, gaussParams=None, emgParams=None, log=print):
+    """Parallel PeakFinder.process (and PeakFinder.fitGaussians / fitEMG with gaussParams / emgParams); returns the
+    combined results."""
     peakConfig = dict(session.config["PeakFinder"])
     jobs = [{"detector": int(det), "data": data.sel(detector=[det]), "params": params, "gaussParams": gaussParams,
-             "peakConfig": peakConfig}
+             "emgParams": emgParams, "peakConfig": peakConfig}
             for det in data["detector"].values]
     # A detector without peaks returns an empty frame, which would turn the merged columns into object dtype
     parts = [r for r in _runJobs(executor, workerFindPeaks, jobs, "peak finding", log)

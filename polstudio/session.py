@@ -51,20 +51,23 @@ DEFAULT_STEPS = [
 DEFAULT_PEAK_PARAMS = {"threshold": 0.2, "peakNo": 1, "roi": [None, None], "distanceFactor": 2,
                        "widthFraction": 0.5, "symmetric": False, "minWidth": False, "slopeLength": False,
                        "maxSlope": False, "slopeStartHeight": None, "noiseRegion": [0, 100],
-                       "fitGaussians": False, "gaussUpperHalf": True, "gaussRoiWidth": None}
+                       "fitGaussians": False, "fitEMG": False, "gaussUpperHalf": True, "gaussRoiWidth": None}
 
-# Peak parameters for PeakFinder.fitGaussians (run after PeakFinder.process), not passed to process
-GAUSS_KEYS = ("fitGaussians", "gaussUpperHalf", "gaussRoiWidth")
+# Peak parameters for PeakFinder.fitGaussians / fitEMG (run after PeakFinder.process), not passed to process
+GAUSS_KEYS = ("fitGaussians", "fitEMG", "gaussUpperHalf", "gaussRoiWidth")
 
 # Signal of a peak used for the transmission calibration and the polarization fit (intMethod):
-# results column -> label. The Gaussian columns come from PeakFinder.fitGaussians.
+# results column -> label. The Gaussian columns come from PeakFinder.fitGaussians, the EMG ones from fitEMG.
 SIGNAL_BASES = {"height": "peak height", "fwhm area": "trace area (FWHM)",
-                "gauss_amplitude": "Gaussian height", "gauss_area": "Gaussian area"}
-GAUSS_BASES = ("gauss_amplitude", "gauss_area")
+                "gauss_amplitude": "Gaussian height", "gauss_area": "Gaussian area",
+                "emg_amplitude": "EMG height", "emg_area": "EMG area"}
+# Signal bases that need a fit: basis -> (Peaks tab toggle, fit name)
+FIT_BASES = {"gauss_amplitude": ("fitGaussians", "Gaussian fit"), "gauss_area": ("fitGaussians", "Gaussian fit"),
+             "emg_amplitude": ("fitEMG", "EMG fit"), "emg_area": ("fitEMG", "EMG fit")}
 
 
 # Where the 1-sigma error of a peak signal comes from: value of the errorSource parameter -> label
-ERROR_SOURCES = {"stack": "spread between stacks", "noise": "noise floor"}
+ERROR_SOURCES = {"stack": "spread between stacks", "noise": "noise floor (max − min)"}
 
 # Auxiliary data: a table with one row per run (any columns), joined to the per-run polarization results.
 # The run column is found by name (first match, case-insensitive) unless chosen explicitly.
@@ -132,10 +135,12 @@ PEAK_TOGGLES = {"slopeLength": (5, False), "maxSlope": (4.0, False), "slopeStart
 
 DEFAULT_POL_PARAMS = {"peakNo": 0, "beta": 2.0, "setPlin": None, "setPhi": None, "fitBeta": False,
                       "intMethod": "height", "useTransmission": True, "Ebind": 0.0,
-                      "allBases": False, "errorSource": "stack", "weightByError": False}
+                      "allBases": False, "errorSource": "stack", "weightByError": False,
+                      "excludeDetectors": []}
 
 # Polarization parameters handled by the session, not passed to Fitter.pol
-POL_SESSION_KEYS = ("useTransmission", "Ebind", "allBases", "errorSource", "weightByError")
+# (excludeDetectors: detectors left out of the fit although the peak results hold them)
+POL_SESSION_KEYS = ("useTransmission", "Ebind", "allBases", "errorSource", "weightByError", "excludeDetectors")
 
 LOADER_KEYS_FOR_CALIBRATION = ("pulseOffset", "pulsePeriod", "pulseWindow", "sampleShift", "baselineRegion")
 
@@ -202,12 +207,16 @@ def forEachRun(data, fn, separateRuns=True):
     return xr.concat(parts, dim="pulse")
 
 
-def findPeaksIn(data, peakConfig, processArgs, gaussArgs=None):
-    """PeakFinder.process on data, then PeakFinder.fitGaussians with gaussArgs (None: no fit). Returns the results."""
+def findPeaksIn(data, peakConfig, processArgs, gaussArgs=None, emgArgs=None):
+    """PeakFinder.process on data, then PeakFinder.fitGaussians with gaussArgs and PeakFinder.fitEMG with emgArgs
+    (None: that fit is skipped). Returns the results."""
     pf = PeakFinder(data, config=peakConfig)
     pf.process(**processArgs)
-    if gaussArgs is not None and isinstance(pf.results, pd.DataFrame) and len(pf.results):
-        pf.fitGaussians(**gaussArgs)
+    if isinstance(pf.results, pd.DataFrame) and len(pf.results):
+        if gaussArgs is not None:
+            pf.fitGaussians(**gaussArgs)
+        if emgArgs is not None:
+            pf.fitEMG(**emgArgs)
     return pf.results
 
 
@@ -520,19 +529,31 @@ class AnalysisSession:
                 "roiWidthMultiplier": None if width in (None, "", False) else float(width), "baseline": "peak",
                 "sigmaColumn": "height error"}
 
+    @staticmethod
+    def _emgArguments(params):
+        """PeakFinder.fitEMG kwargs from the GUI parameters, or None when the fit is off. Same baseline, noise errors
+        and fit region width (gaussRoiWidth, default 2) as the Gaussian fit; always all samples of the region."""
+        if not params.get("fitEMG"):
+            return None
+        width = params.get("gaussRoiWidth")
+        return {"roiWidthMultiplier": None if width in (None, "", False) else float(width), "baseline": "peak",
+                "sigmaColumn": "height error"}
+
     def _computeResults(self, data, log=print):
-        """Peak finding (and the Gaussian fit) on data (any subset of detectors); returns enriched results."""
+        """Peak finding (and the Gaussian / EMG fits) on data (any subset of detectors); returns enriched results."""
         args = self._peakArguments(self.state["peaks"])
         gaussArgs = self._gaussArguments(self.state["peaks"])
+        emgArgs = self._emgArguments(self.state["peaks"])
         if self.nWorkers() > 1 and data.sizes["detector"] > 1:
             from . import parallel
-            results = parallel.findPeaks(self, self.executor(), data, args, gaussArgs, log=log)
+            results = parallel.findPeaks(self, self.executor(), data, args, gaussArgs, emgArgs, log=log)
         else:
-            results = findPeaksIn(data, self.config["PeakFinder"], args, gaussArgs)
-        if gaussArgs is not None and results is not None and len(results) and "gauss_amplitude" in results:
-            failed = int(results["gauss_amplitude"].isna().sum())
-            if failed:
-                log(f"Gaussian fit failed for {failed}/{len(results)} peaks (left as NaN)")
+            results = findPeaksIn(data, self.config["PeakFinder"], args, gaussArgs, emgArgs)
+        for fitArgs, column, name in ((gaussArgs, "gauss_amplitude", "Gaussian"), (emgArgs, "emg_amplitude", "EMG")):
+            if fitArgs is not None and results is not None and len(results) and column in results:
+                failed = int(results[column].isna().sum())
+                if failed:
+                    log(f"{name} fit failed for {failed}/{len(results)} peaks (left as NaN)")
         return self.enrichResults(results)
 
     def findPeaks(self, params=None, data=None):
@@ -807,7 +828,7 @@ class AnalysisSession:
         if allBases:
             missing = [SIGNAL_BASES[b] for b in SIGNAL_BASES if b not in bases]
             if missing:
-                log(f"Transmission: no values for {', '.join(missing)} (fitGaussians off?), skipped")
+                log(f"Transmission: no values for {', '.join(missing)} (fitGaussians / fitEMG off?), skipped")
         byBasis = {}
         for basis in bases:
             cal = Calibrate(self.results.copy(), config=self.config["Calibrate"], bindingEnergy=bindingEnergy)
@@ -845,8 +866,9 @@ class AnalysisSession:
         """Raise a readable error when the results have no column for the signal basis intMethod."""
         if intMethod in self.results:
             return
-        if intMethod in GAUSS_BASES:
-            raise ValueError(f"'{SIGNAL_BASES[intMethod]}' needs the Gaussian fit: tick fitGaussians in the Peaks tab "
+        if intMethod in FIT_BASES:
+            toggle, fit = FIT_BASES[intMethod]
+            raise ValueError(f"'{SIGNAL_BASES[intMethod]}' needs the {fit}: tick {toggle} in the Peaks tab "
                              "and find the peaks again")
         raise ValueError(f"The peak results have no column {intMethod!r}; use one of "
                          + ", ".join(f"{k!r} ({v})" for k, v in SIGNAL_BASES.items()))
@@ -965,6 +987,14 @@ class AnalysisSession:
         self.polarizationInputs = self._polarizationSignature()
         return self.polarization
 
+    @staticmethod
+    def fitSelection(results, params):
+        """The peak results a fit with these parameters uses: without the detectors in excludeDetectors."""
+        excluded = [int(d) for d in (params.get("excludeDetectors") or [])]
+        if results is None or not excluded:
+            return results
+        return results[~results["detector"].isin(excluded)]
+
     def _fitPolarization(self, results, params):
         """
         Fitter.pol on results with one signal basis (params["intMethod"]). Returns {"params", "errors", "settings",
@@ -972,7 +1002,11 @@ class AnalysisSession:
         errorSource, the transmission coefficient and both after the correction).
         """
         params = dict(params)
+        results = self.fitSelection(results, params)
         session = {k: params.pop(k, DEFAULT_POL_PARAMS[k]) for k in POL_SESSION_KEYS}
+        excluded = sorted(int(d) for d in (session["excludeDetectors"] or []))
+        if not len(results):
+            raise ValueError(f"No detectors left for the fit (excluded: {excluded})")
         basis = params.get("intMethod") or "height"
         params["intMethod"] = basis
         self._requireBasis(basis)
@@ -995,7 +1029,7 @@ class AnalysisSession:
                 results = results.assign(**{errCol: np.nan})
         if not used[errCol].notna().any() if errCol in used else True:
             message = (f"No noise-floor errors for '{SIGNAL_BASES.get(basis, basis)}': find the peaks again "
-                       "(errors need a noiseRegion; the Gaussian ones need fitGaussians)")
+                       "(errors need a noiseRegion; the Gaussian / EMG ones need fitGaussians / fitEMG)")
             if session["weightByError"]:
                 raise ValueError(message)
             warnings.append(message)
@@ -1022,7 +1056,8 @@ class AnalysisSession:
             "chi2red": self._reducedChi2(points, fitValues, params, len(fitParams) - sum(
                 params.get(k) is not None for k in ("setPlin", "setPhi"))),
             "settings": _jsonable({**params, "useTransmission": transParam is not None, "errorSource": source,
-                                   "weightByError": bool(session["weightByError"]), "Ebind": session["Ebind"]}),
+                                   "weightByError": bool(session["weightByError"]), "Ebind": session["Ebind"],
+                                   "excludeDetectors": excluded}),
             "warnings": warnings,
             "points": _jsonable(points.to_dict(orient="list")),
         }
@@ -1058,7 +1093,7 @@ class AnalysisSession:
                 log(f"Warning: {warning}")
         rows = []
         self.runFits = {}
-        for run, group in self.results.groupby("daq_run"):
+        for run, group in self.fitSelection(self.results, params).groupby("daq_run"):
             for basis in bases:
                 row = {"run": int(run), "intMethod": basis,
                        "photon energy": group["Photon Energy"].median() if "Photon Energy" in group else np.nan,
