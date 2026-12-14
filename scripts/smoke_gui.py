@@ -88,13 +88,14 @@ def main(dataDir, outDir):
 
     window.applySteps()
     wait(window, app)
-    # per-peak baseline + Gaussian fit, used as the signal basis for calibration and polarization
-    for key, value in (("slopeLength", 5), ("maxSlope", 4.0), ("fitGaussians", True)):
+    # per-peak baseline + Gaussian and EMG fits, used as signal bases for calibration and polarization
+    for key, value in (("slopeLength", 5), ("maxSlope", 4.0), ("fitGaussians", True), ("fitEMG", True)):
         window.peaksTab.form.setValue(key, value)
     window.peaksTab.findRequested.emit(window.peaksTab.params())
     wait(window, app)
     assert window.session.results is not None and len(window.session.results), "no peaks"
     assert window.session.results["gauss_area"].notna().any(), "no Gaussian fits"
+    assert window.session.results["emg_area"].notna().any(), "no EMG fits"
     shot(window, app, outDir, "3_peaks", window.peaksTab)
     window.peaksTab.axisCombo.setCurrentIndex(1)
     shot(window, app, outDir, "3b_peaks_ns", window.peaksTab)
@@ -104,7 +105,7 @@ def main(dataDir, outDir):
     window.computeTransmission()
     wait(window, app)
     assert window.session.calibrationMeta.get("intMethod") == "gauss_area"
-    assert len(window.session.transmissionByBasis) == 4, "no transmission set for every signal basis"
+    assert len(window.session.transmissionByBasis) == 6, "no transmission set for every signal basis"
     shot(window, app, outDir, "4_calibration", window.calibrationTab)
 
     window.polarizationTab.form.setValue("intMethod", "gauss_area")
@@ -112,9 +113,98 @@ def main(dataDir, outDir):
     assert window.polarizationTab.params()["intMethod"] == "gauss_area"
     window.fitPolarization(window.polarizationTab.params())
     assert window.session.polarization["settings"]["intMethod"] == "gauss_area"
-    assert len(window.session.polarizationByBasis) == 4, "not every signal basis fitted"
+    assert len(window.session.polarizationByBasis) == 6, "not every signal basis fitted"
     assert not any(f["warnings"] for f in window.session.polarizationByBasis.values())
     assert window.polarizationTab.pointsModel.rowCount() > 0, "no fit points listed"
+    # Polar plot (pyqtgraph): zoomable, and clicking a detector's point draws its traces
+    tab = window.polarizationTab
+    window.tabs.setCurrentWidget(tab)
+    app.processEvents()
+    polar = tab.polarPlot
+    scatters = [i for i in polar.plot.items if isinstance(i, pg.ScatterPlotItem) and i is not polar._highlight]
+    assert len(scatters) == 6, f"one point set per signal basis expected, got {len(scatters)}"
+    nDetectors = len(tab._processedDetectors())
+    # traces carry a legend name, the peak overlays do not
+    traceCurves = lambda: [i for i in tab.tracePlot.plot.items if isinstance(i, pg.PlotDataItem) and i.name()]
+    peakItems = lambda: [i for i in tab.tracePlot.plot.items if isinstance(i, pg.PlotDataItem) and not i.name()]
+    assert len(traceCurves()) == nDetectors, "all detectors' traces expected without a click"
+    def settle():
+        for _ in range(5):
+            app.processEvents()
+
+    def viewWidth():
+        settle()
+        (lo, hi), _ = polar.viewBox.viewRange()
+        return hi - lo
+
+    polar.plot.enableAutoRange()   # what a double-click does
+    full = viewWidth()
+    polar.viewBox.scaleBy((0.5, 0.5))
+    assert viewWidth() < 0.6 * full, "polar plot did not zoom"
+    polar.plot.enableAutoRange()
+    assert abs(viewWidth() - full) < 0.05 * full, "zoom not reset"
+
+    class Click:
+        def __init__(self, modifiers=Qt.KeyboardModifier.NoModifier):
+            self._modifiers = modifiers
+        def modifiers(self):
+            return self._modifiers
+        def accept(self):
+            pass
+
+    spots = list(scatters[0].points())
+    perSpot = sorted(polar._points)   # detectors of the points, in the order of each point set
+    assert len(spots) == len(perSpot)
+    polar._spotsClicked(perSpot, [spots[0]], Click())
+    assert tab.traceDetectors() == [perSpot[0]], tab.traceDetectors()
+    assert len(traceCurves()) == 1, "clicked detector's trace only expected"
+    polar._spotsClicked(perSpot, [spots[1]], Click(Qt.KeyboardModifier.ControlModifier))
+    assert tab.traceDetectors() == sorted(perSpot[:2]) and len(traceCurves()) == 2, tab.traceDetectors()
+    assert polar._highlight is not None and len(polar._highlight.points()) == 2 * 6, "selected points not ringed"
+    tab.tracePlot.allButton.click()
+    assert tab.traceDetectors() == [] and len(traceCurves()) == nDetectors
+    # hovering a point shows its detector's traces until the mouse leaves it
+    polar._spotsHovered(scatters[0], perSpot, [spots[2]])
+    assert len(traceCurves()) == 1 and "hovering" in tab.tracePlot.label.text(), tab.tracePlot.label.text()
+    assert traceCurves()[0].name() == tab._detectorName(perSpot[2])
+    polar._spotsHovered(scatters[1], perSpot, [])   # another point set: the hover stays
+    assert len(traceCurves()) == 1
+    polar._spotsHovered(scatters[0], perSpot, [])
+    assert len(traceCurves()) == nDetectors and "hovering" not in tab.tracePlot.label.text()
+    polar._spotsClicked(perSpot, [spots[0]], Click())
+    # one pulse with its peaks, baselines and Gaussian / EMG fits as on the Peaks tab, scaled by transmission
+    assert tab.tracePlot.navigator.isVisibleTo(tab.tracePlot) and "pulse" in tab.tracePlot.plot.titleLabel.text
+    assert tab.tracePlot.transmissionCheck.isChecked() and "scaled by transmission" in tab.tracePlot.label.text()
+    assert len(traceCurves()) == 1 and "peaks (purple" in tab.tracePlot.label.text(), tab.tracePlot.label.text()
+    for k in range(20):   # a pulse where the detector has a fitted peak
+        tab.tracePlot.navigator.setPosition(k)
+        if len(peakItems()) >= 3:
+            break
+    assert len(peakItems()) >= 3, "peaks / fits of the pulse not drawn"
+    shot(window, app, outDir, "5a_single_pulse", tab)
+    # Detectors in the fit: unticking an ADC channel in the Data dock (no update) or in the Polarization tab
+    # leaves it out of the next fit; ticking it again brings it back
+    tab = window.polarizationTab
+    fitted = sorted(set(window.session.polarization["points"]["detector"]))
+    assert sorted(tab.detectorBoxes) == sorted(window.session.resultsDetectors), "detector boxes != peak results"
+    first, second = fitted[0], fitted[1]
+    window.dataPanel.channelBoxes[first].setChecked(False)
+    tab.detectorBoxes[second].setChecked(False)
+    assert not tab.detectorBoxes[first].isChecked()
+    assert not window.session.polarizationIsCurrent() and tab.resultLabel.text().startswith("Outdated")
+    window.fitPolarization(tab.params())
+    for fit in window.session.polarizationByBasis.values():
+        used = set(fit["points"]["detector"])
+        assert first not in used and second not in used, f"excluded detectors fitted: {used}"
+        assert fit["settings"]["excludeDetectors"] == sorted([first, second])
+    window.fitRuns(tab.params())
+    wait(window, app)
+    assert window.session.runPolarization["nDetectors"].max() <= len(fitted) - 2
+    window.dataPanel.channelBoxes[first].setChecked(True)
+    tab.detectorBoxes[second].setChecked(True)
+    assert window.session.state["polarization"]["excludeDetectors"] == []
+    window.fitPolarization(tab.params())
+    assert sorted(set(window.session.polarization["points"]["detector"])) == fitted
     window.fitRuns(window.polarizationTab.params())
     wait(window, app)
     assert window.session.runPolarization is not None and len(window.session.runPolarization), "no per-run fits"
@@ -152,28 +242,30 @@ def main(dataDir, outDir):
     assert any(isinstance(i, pg.ScatterPlotItem) for i in added.plot.items), "added plot is empty"
     tab.overviewPlots[1].removeButton.click()
     assert [p["y"] for p in overview["plots"]] == ["Plin", "temperature"] and len(tab.overviewPlots) == 2
-    # Hover a point: polar plot and heatmap show its run; click: select / unselect runs
+    # Hover a point: polar plot and trace plot show its run; click: select / unselect runs
     window.tabs.setCurrentWidget(tab)
     # ... with the overview lifted out into its own window
     tab.overviewDock.setFloating(True)
     app.processEvents()
     assert tab.overviewDock.isFloating() and tab.overviewDock.isVisible(), "overview not lifted out"
-    heatmapRuns =window.session.traceRuns(window.session.processed)
-    assert heatmapRuns is not None and set(runs) <= set(heatmapRuns[np.isfinite(heatmapRuns)].astype(int)), \
+    traceRuns = window.session.traceRuns(window.session.processed)
+    assert traceRuns is not None and set(runs) <= set(traceRuns[np.isfinite(traceRuns)].astype(int)), \
         "processed traces cannot be matched to the fitted runs"
-    heatmapHasRuns = True
     scatter = next(i for i in tab.overviewPlots[0].plot.items if isinstance(i, pg.ScatterPlotItem))
     spotOf = {}
     for spot in scatter.points():
         spotOf.setdefault(tab._runsOfPoints([spot])[0], spot)
     tab._pointsHovered(scatter, [spotOf[runs[0]]])
-    assert tab.shownRuns() == [runs[0]] and tab.polAx.get_title().startswith(f"Run {runs[0]}"), tab.polAx.get_title()
-    if heatmapHasRuns:
-        assert window.heatmapTab._runs == [runs[0]] and f"run {runs[0]}" in window.heatmapTab.infoLabel.text()
+    title = tab.polarPlot.title()
+    assert tab.shownRuns() == [runs[0]] and title.startswith(f"Run {runs[0]}"), title
+    # the trace plot steps through the pulses of the hovered run only
+    assert f"pulses of run {runs[0]}" in tab.tracePlot.label.text(), tab.tracePlot.label.text()
+    assert len(tab._navigatorPulses) == int((traceRuns == runs[0]).sum()), "navigator not limited to the run"
+    assert (traceRuns[tab._navigatorPulses] == runs[0]).all()
+    assert len(traceCurves()) == 1, "the clicked detector's trace of the hovered run expected"
     tab._pointsHovered(scatter, [])
-    assert tab.shownRuns() == [] and tab.polAx.get_title().startswith("Detector mean"), "hover not cleared"
-    heatmap = window.heatmapTab
-    assert heatmap.navigator.isVisibleTo(heatmap) and not heatmap.runNavigator.isVisibleTo(heatmap)
+    assert tab.shownRuns() == [] and tab.polarPlot.title().startswith("Detector mean"), "hover not cleared"
+    assert len(tab._navigatorPulses) == window.session.processed.sizes["pulse"], "navigator not back to all pulses"
     for run in runs:
         scatter = next(i for i in tab.overviewPlots[0].plot.items if isinstance(i, pg.ScatterPlotItem))
         spot = next(s for s in scatter.points() if tab._runsOfPoints([s]) == [run])
@@ -182,26 +274,13 @@ def main(dataDir, outDir):
             app.processEvents()
     assert tab.selectedRuns() == runs and tab.shownRuns() == runs, tab.selectedRuns()
     expectedTitle = "Runs" if len(runs) > 1 else f"Run {runs[0]}"
-    assert tab.polAx.get_title().startswith(expectedTitle), tab.polAx.get_title()
-    if heatmapHasRuns:
-        assert window.heatmapTab._runs == runs
-        # the heatmap shows the selected runs one at a time, stepped with its run selector
-        assert heatmap.runNavigator.isVisibleTo(heatmap) and not heatmap.navigator.isVisibleTo(heatmap)
-        images = []
-        for k, run in enumerate(runs):
-            heatmap.runNavigator.setPosition(k)
-            info = heatmap.infoLabel.text()
-            assert heatmap.currentRun() == run, (heatmap.currentRun(), run)
-            assert f"<b>run {run}</b>" in info and f"mean of {int((heatmapRuns == run).sum())} pulses" in info, info
-            images.append(np.array(heatmap.polar.image.image, copy=True))
-        if len(runs) > 1:
-            assert not np.array_equal(images[0], images[1]), "the runs show the same heatmap"
-        heatmap.runNavigator.setPosition(0)
-        window.tabs.setCurrentWidget(window.heatmapHost)
-        assert window.heatmapTab._runs == [], "Heatmap tab should show its own trace"
-        assert tab.overviewDock.isVisible(), "lifted-out overview hidden on another tab"
-        window.tabs.setCurrentWidget(tab)
-        assert window.heatmapTab._runs == runs
+    assert tab.polarPlot.title().startswith(expectedTitle), tab.polarPlot.title()
+    # one pulse of the selected runs, the clicked detector's trace
+    assert np.isin(traceRuns[tab._navigatorPulses], runs).all() and len(traceCurves()) == 1
+    window.tabs.setCurrentWidget(window.heatmapHost)
+    assert window.heatmapTab.parent() is window.heatmapHost, "heatmap left its tab"
+    assert tab.overviewDock.isVisible(), "lifted-out overview hidden on another tab"
+    window.tabs.setCurrentWidget(tab)
     tab.overviewDock.setFloating(False)
     app.processEvents()
     assert not tab.overviewDock.isFloating() and len(tab.bottomWindow.tabifiedDockWidgets(tab.overviewDock)) == 2, \
@@ -216,8 +295,8 @@ def main(dataDir, outDir):
             app.processEvents()
         assert tab.selectedRuns() == runs[1:], "run not unselected"
     window.heatmapTab.transmissionCheck.setChecked(True)
+    assert "scaled by transmission" in tab.tracePlot.label.text(), tab.tracePlot.label.text()
     shot(window, app, outDir, "5_polarization", window.polarizationTab)
-    assert window.heatmapTab.parent() is window.polarizationTab.heatmapHost, "heatmap not shown on Polarization"
 
     # Settings window: the default colour scale (viridis) changes the heatmap and the overview's colour scale
     from polstudio.preferences import preferences
@@ -255,8 +334,8 @@ def main(dataDir, outDir):
     reopened = window.polarizationTab
     assert reopened.selectedRuns() == (runs[1:] or runs), "run selection not restored"
     # per-run fits of a reopened session are redone from the peak results for the polar plot
-    assert reopened.polAx.get_title().startswith(f"Run {reopened.selectedRuns()[0]}: detector mean"), \
-        reopened.polAx.get_title()
+    assert reopened.polarPlot.title().startswith(f"Run {reopened.selectedRuns()[0]}: detector mean"), \
+        reopened.polarPlot.title()
     shot(window, app, outDir, "6_reopened", window.peaksTab)
     print("GUI SMOKE TEST PASSED")
     window.close()

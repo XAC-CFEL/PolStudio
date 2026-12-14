@@ -40,6 +40,7 @@ class DataPanel(QWidget):
     folderRequested = pyqtSignal(str)
     loadRequested = pyqtSignal(dict)
     updateRequested = pyqtSignal(dict)
+    channelToggled = pyqtSignal(int, bool)   # ADC channel (un)ticked by the user
 
     def __init__(self, session, parent=None):
         super().__init__(parent)
@@ -172,6 +173,7 @@ class DataPanel(QWidget):
             if nxs:
                 box.setToolTip(f"histogram_ch{ch + 1:02d}")
             box.setChecked(ch in selected)
+            box.toggled.connect(lambda on, ch=ch: self.channelToggled.emit(ch, on))
             self.channelGrid.addWidget(box, i // 4, i % 4)
             self.channelBoxes[ch] = box
 

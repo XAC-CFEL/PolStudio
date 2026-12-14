@@ -1,5 +1,6 @@
 """Session folder export: tables via AnalysisSession.save, plus matplotlib and pyqtgraph figures."""
 import datetime
+import re
 from pathlib import Path
 
 import matplotlib.pyplot as plt
@@ -25,12 +26,11 @@ def _saveFigure(fig, base, formats=("png", "pdf")):
         fig.savefig(f"{base}.{fmt}", dpi=300 if fmt == "png" else None, bbox_inches="tight")
 
 
-def exportPlots(session, folder, views=None, polarizationFigure=None, log=print):
+def exportPlots(session, folder, views=None, log=print):
     """
     Write plots/ into a session folder.
 
     views : dict name -> pyqtgraph GraphicsScene-holding widget (exported as PNG, what the user sees)
-    polarizationFigure : matplotlib Figure of the Polarization tab
     """
     plots = Path(folder) / "plots"
     plots.mkdir(parents=True, exist_ok=True)
@@ -68,10 +68,6 @@ def exportPlots(session, folder, views=None, polarizationFigure=None, log=print)
             except Exception as e:
                 log(f"transmission plot skipped: {e}")
 
-    if polarizationFigure is not None and session.polarization is not None:
-        _saveFigure(polarizationFigure, plots / "polarization")
-        written.append("polarization")
-
     if views:
         import pyqtgraph.exporters as exporters
         for name, widget in views.items():
@@ -86,9 +82,68 @@ def exportPlots(session, folder, views=None, polarizationFigure=None, log=print)
     return written
 
 
-def exportSession(session, folder=None, views=None, polarizationFigure=None, processed=True, log=print):
+def exportViews(parts, fileName, scale=2.0):
+    """
+    Write several pyqtgraph views (PlotWidget, GraphicsLayoutWidget, …) as one picture, e.g. all plots of the
+    per-run overview with their legend. pyqtgraph's own export covers only the scene of one view.
+
+    parts : [(view, (x, y))] - each view and its top-left corner in the picture, in screen pixels
+    fileName : .svg (vector, every view a nested <svg>) or any image format Qt writes (scale × the screen size)
+    """
+    from PyQt6.QtCore import QRectF
+    from PyQt6.QtGui import QColor, QImage, QPainter
+    import pyqtgraph as pg
+    import pyqtgraph.exporters as exporters
+
+    width = max(x + view.width() for view, (x, _) in parts)
+    height = max(y + view.height() for view, (_, y) in parts)
+    background = QColor(pg.mkColor(pg.getConfigOption("background")))
+    if str(fileName).lower().endswith(".svg"):
+        body = []
+        for i, (view, (x, y)) in enumerate(parts):
+            exporter = exporters.SVGExporter(view.scene())
+            w, h = exporter.parameters()["width"], exporter.parameters()["height"]
+            svg = exporter.export(toBytes=True).decode("utf-8")
+            svg = svg[svg.index("<svg"):]   # without the XML declaration
+            # ids (clip paths, …) are unique only within one view
+            svg = re.sub(r'id="([^"]+)"', rf'id="v{i}_\1"', svg)
+            svg = re.sub(r"url\(#([^)]+)\)", rf"url(#v{i}_\1)", svg)
+            svg = svg.replace('href="#', f'href="#v{i}_')
+            body.append(svg.replace("<svg ", f'<svg x="{x}" y="{y}" width="{w:g}" height="{h:g}" ', 1))
+        Path(fileName).write_text(
+            '<?xml version="1.0" encoding="UTF-8" standalone="no"?>\n'
+            '<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" version="1.1" '
+            f'width="{width}" height="{height}" viewBox="0 0 {width} {height}">\n'
+            f'<rect width="100%" height="100%" fill="{background.name()}" fill-opacity="{background.alphaF():g}"/>\n'
+            + "".join(body) + "</svg>\n", encoding="utf-8")
+        return
+    # Scaled through the device pixel ratio, not the painter: legends ignore the painter's scaling (they keep their
+    # size when a plot is zoomed), so ImageExporter's larger widths leave them at screen size
+    image = QImage(int(round(width * scale)), int(round(height * scale)), QImage.Format.Format_ARGB32)
+    image.setDevicePixelRatio(scale)
+    image.fill(background)
+    painter = QPainter(image)
+    try:
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        for view, (x, y) in parts:
+            exporter = exporters.ImageExporter(view.scene())
+            source = QRectF(exporter.getSourceRect())
+            exporter.setExportMode(True, {"antialias": True, "background": background, "painter": painter,
+                                          "resolutionScale": 1.0})
+            try:
+                view.scene().render(painter, QRectF(x, y, view.width(), view.height()), source)
+            finally:
+                exporter.setExportMode(False)
+    finally:
+        painter.end()
+    image.setDevicePixelRatio(1.0)
+    if not image.save(str(fileName)):
+        raise OSError(f"could not write {fileName}")
+
+
+def exportSession(session, folder=None, views=None, processed=True, log=print):
     folder = Path(folder) if folder else defaultSessionFolder(session)
     session.save(folder, processed=processed)
-    written = exportPlots(session, folder, views=views, polarizationFigure=polarizationFigure, log=log)
+    written = exportPlots(session, folder, views=views, log=log)
     log(f"Session saved to {folder} ({len(written)} plots)")
     return folder

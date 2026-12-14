@@ -8,8 +8,7 @@ AngularHeatmapCanvas / CartesianHeightCanvas:
 
 Options as in PolScope: sample range, interpolate, show peaks (marker + width bar);
 plus colormap, a colour bar with draggable levels, the choice of run / train / pulse and scaling by the
-transmission calibration. The same panel is shown on the Polarization tab (it moves to the visible tab via
-PanelHost), so both tabs always show the same map with the same settings.
+transmission calibration.
 """
 import numpy as np
 import pandas as pd

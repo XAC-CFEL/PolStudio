@@ -18,7 +18,7 @@ CAL_TOOLTIPS = {
     "setBeta": "β₂ of the reference distribution", "setPhi": "φ (deg) of the reference distribution",
     "setPlin": "Linear polarization of the reference distribution",
     "intMethod": "Signal of a peak the transmission coefficients are derived from. Use the same one in the "
-                 "polarization fit; the Gaussian ones need fitGaussians in the Peaks tab.",
+                 "polarization fit; the Gaussian / EMG ones need fitGaussians / fitEMG in the Peaks tab.",
     "allBases": "Also compute the transmission from every other signal basis the results hold, to compare them "
                 "(plotted relative to their median) and to fit the polarization with each one. intMethod stays the "
                 "active calibration.",

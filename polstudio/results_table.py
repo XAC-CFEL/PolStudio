@@ -95,6 +95,9 @@ class ResultsTable:
         s, results = session.state, session.results
         params, errors, settings = pol["params"], pol["errors"], pol["settings"]
         peakNo = settings.get("peakNo", s["polarization"].get("peakNo", 0))
+        excluded = {int(d) for d in settings.get("excludeDetectors") or []}
+        detectors = sorted(set(session.resultsDetectors) - excluded)
+        results = session.fitSelection(results, settings)
         used = results[results["peakNo"] == peakNo] if results is not None else pd.DataFrame()
         runs = sorted({runNumber(f) for f in s["files"]} - {None})
         tids = session.trainIds() if session.loader is not None else np.array([])
@@ -106,8 +109,8 @@ class ResultsTable:
             "scale": params.get("scale"), "chi2red": pol.get("chi2red"),
             "beta2": params.get("beta2", settings.get("beta")), "beta2 error": errors.get("beta2"),
             "photon energy": float(used["Photon Energy"].median()) if "Photon Energy" in used and len(used) else None,
-            "detectors": ";".join(str(d) for d in sorted(session.resultsDetectors)),
-            "nDetectors": len(session.resultsDetectors),
+            "detectors": ";".join(str(d) for d in detectors),
+            "nDetectors": len(detectors),
             "nPeaks": len(used),
             "nTraces": session.processed.sizes["pulse"] if session.processed is not None else None,
             "files": ";".join(Path(f).name for f in s["files"]),

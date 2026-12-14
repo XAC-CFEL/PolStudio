@@ -22,6 +22,8 @@ def main(argv=None):
     app = QApplication(sys.argv[:1])
     app.setApplicationName("PolStudio")
     pg.setConfigOptions(background="w", foreground="k", antialias=False)
+    from .pg_compat import install as installPyqtgraphFixes
+    installPyqtgraphFixes()
 
     from .main_window import MainWindow
     from .session import AnalysisSession
